@@ -41,6 +41,7 @@ pub fn router(raft: TalaanRaft, secret: String) -> Router {
     Router::new()
         .route("/raft/append", post(append))
         .route("/raft/vote", post(vote))
+        .route("/raft/prevote", post(pre_vote))
         .route("/raft/snapshot", post(snapshot))
         .route("/raft/status", axum::routing::get(status))
         .route("/raft/members", post(add_member))
@@ -94,6 +95,14 @@ async fn append(State(s): State<Arc<Srv>>, h: HeaderMap, body: Bytes) -> Respons
             .await
             .map(|r| -> StreamAppendResult<TypeConfig> { r.map_err(Into::into) }),
     )
+}
+
+async fn pre_vote(State(s): State<Arc<Srv>>, h: HeaderMap, body: Bytes) -> Response {
+    let req: VoteRequest<TypeConfig> = match parse(&s, &h, &body) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    reply(s.raft.pre_vote(req).await)
 }
 
 async fn status(State(s): State<Arc<Srv>>, h: HeaderMap) -> Response {
@@ -255,6 +264,14 @@ impl RaftNetworkV2<TypeConfig> for HttpClient {
         option: RPCOption,
     ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
         self.call("vote", &rpc, &option).await.map_err(rpc_err)
+    }
+
+    async fn pre_vote(
+        &mut self,
+        rpc: VoteRequest<TypeConfig>,
+        option: RPCOption,
+    ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
+        self.call("prevote", &rpc, &option).await.map_err(rpc_err)
     }
 
     async fn full_snapshot(

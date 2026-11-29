@@ -25,8 +25,14 @@ fn ioe(e: impl ToString) -> io::Error {
     io::Error::other(e.to_string())
 }
 
-// shortcut: redb calls block the async task briefly (one fsync per call); move them to
-// spawn_blocking if Raft heartbeats ever stall under write load.
+/// Run disk work off the async threads: a stalled fsync there delays heartbeats and makes a
+/// healthy leader look dead (the failover test caught this).
+async fn off<T: Send + 'static>(
+    f: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    tokio::task::spawn_blocking(f).await.map_err(ioe)?
+}
+
 fn get_meta<T: DeserializeOwned>(db: &Database, key: &str) -> io::Result<Option<T>> {
     let tx = db.begin_read().map_err(ioe)?;
     let t = match tx.open_table(META) {
@@ -59,24 +65,29 @@ impl RaftLogReader<TypeConfig> for LogStore {
         &mut self,
         range: RB,
     ) -> Result<Vec<EntryOf<TypeConfig>>, io::Error> {
-        let tx = self.db.begin_read().map_err(ioe)?;
-        let t = match tx.open_table(LOG) {
-            Ok(t) => t,
-            Err(redb::TableError::TableDoesNotExist(_)) => return Ok(vec![]),
-            Err(e) => return Err(ioe(e)),
-        };
+        let db = self.db.clone();
         let r = (range.start_bound().cloned(), range.end_bound().cloned());
-        t.range(r)
-            .map_err(ioe)?
-            .map(|r| {
-                let (_, v) = r.map_err(ioe)?;
-                serde_json::from_slice(v.value()).map_err(ioe)
-            })
-            .collect()
+        off(move || {
+            let tx = db.begin_read().map_err(ioe)?;
+            let t = match tx.open_table(LOG) {
+                Ok(t) => t,
+                Err(redb::TableError::TableDoesNotExist(_)) => return Ok(vec![]),
+                Err(e) => return Err(ioe(e)),
+            };
+            t.range(r)
+                .map_err(ioe)?
+                .map(|r| {
+                    let (_, v) = r.map_err(ioe)?;
+                    serde_json::from_slice(v.value()).map_err(ioe)
+                })
+                .collect()
+        })
+        .await
     }
 
     async fn read_vote(&mut self) -> Result<Option<VoteOf<TypeConfig>>, io::Error> {
-        get_meta(&self.db, "vote")
+        let db = self.db.clone();
+        off(move || get_meta(&db, "vote")).await
     }
 }
 
@@ -84,6 +95,90 @@ impl RaftLogStorage<TypeConfig> for LogStore {
     type LogReader = Self;
 
     async fn get_log_state(&mut self) -> Result<LogState<TypeConfig>, io::Error> {
+        let me = self.clone();
+        off(move || me.log_state()).await
+    }
+
+    async fn get_log_reader(&mut self) -> Self::LogReader {
+        self.clone()
+    }
+
+    async fn save_vote(&mut self, vote: &VoteOf<TypeConfig>) -> Result<(), io::Error> {
+        let (db, vote) = (self.db.clone(), *vote);
+        off(move || put_meta(&db, "vote", &vote)).await
+    }
+
+    async fn save_committed(&mut self, c: Option<LogIdOf<TypeConfig>>) -> Result<(), io::Error> {
+        let db = self.db.clone();
+        off(move || put_meta(&db, "committed", &c)).await
+    }
+
+    async fn read_committed(&mut self) -> Result<Option<LogIdOf<TypeConfig>>, io::Error> {
+        let db = self.db.clone();
+        off(move || Ok(get_meta::<Option<LogIdOf<TypeConfig>>>(&db, "committed")?.flatten())).await
+    }
+
+    async fn append<I>(
+        &mut self,
+        entries: I,
+        callback: IOFlushed<TypeConfig>,
+    ) -> Result<(), io::Error>
+    where
+        I: IntoIterator<Item = EntryOf<TypeConfig>> + OptionalSend,
+        I::IntoIter: OptionalSend,
+    {
+        let rows = entries
+            .into_iter()
+            .map(|e| Ok((e.index(), serde_json::to_vec(&e).map_err(ioe)?)))
+            .collect::<io::Result<Vec<_>>>()?;
+        let db = self.db.clone();
+        off(move || {
+            let tx = db.begin_write().map_err(ioe)?;
+            {
+                let mut t = tx.open_table(LOG).map_err(ioe)?;
+                for (i, v) in &rows {
+                    t.insert(*i, v.as_slice()).map_err(ioe)?;
+                }
+            }
+            tx.commit().map_err(ioe)
+        })
+        .await?;
+        callback.io_completed(Ok(()));
+        Ok(())
+    }
+
+    async fn truncate_after(&mut self, last: Option<LogIdOf<TypeConfig>>) -> Result<(), io::Error> {
+        let from = last.map_or(0, |l| l.index() + 1);
+        let db = self.db.clone();
+        off(move || {
+            let tx = db.begin_write().map_err(ioe)?;
+            tx.open_table(LOG)
+                .map_err(ioe)?
+                .retain(|k, _| k < from)
+                .map_err(ioe)?;
+            tx.commit().map_err(ioe)
+        })
+        .await
+    }
+
+    async fn purge(&mut self, log_id: LogIdOf<TypeConfig>) -> Result<(), io::Error> {
+        let db = self.db.clone();
+        off(move || {
+            put_meta(&db, "purged", &log_id)?;
+            let upto = log_id.index();
+            let tx = db.begin_write().map_err(ioe)?;
+            tx.open_table(LOG)
+                .map_err(ioe)?
+                .retain(|k, _| k > upto)
+                .map_err(ioe)?;
+            tx.commit().map_err(ioe)
+        })
+        .await
+    }
+}
+
+impl LogStore {
+    fn log_state(&self) -> io::Result<LogState<TypeConfig>> {
         let purged: Option<LogIdOf<TypeConfig>> = get_meta(&self.db, "purged")?;
         let last = {
             let tx = self.db.begin_read().map_err(ioe)?;
@@ -104,65 +199,6 @@ impl RaftLogStorage<TypeConfig> for LogStore {
             last_log_id: last.or(purged),
             last_purged_log_id: purged,
         })
-    }
-
-    async fn get_log_reader(&mut self) -> Self::LogReader {
-        self.clone()
-    }
-
-    async fn save_vote(&mut self, vote: &VoteOf<TypeConfig>) -> Result<(), io::Error> {
-        put_meta(&self.db, "vote", vote)
-    }
-
-    async fn save_committed(&mut self, c: Option<LogIdOf<TypeConfig>>) -> Result<(), io::Error> {
-        put_meta(&self.db, "committed", &c)
-    }
-
-    async fn read_committed(&mut self) -> Result<Option<LogIdOf<TypeConfig>>, io::Error> {
-        Ok(get_meta::<Option<LogIdOf<TypeConfig>>>(&self.db, "committed")?.flatten())
-    }
-
-    async fn append<I>(
-        &mut self,
-        entries: I,
-        callback: IOFlushed<TypeConfig>,
-    ) -> Result<(), io::Error>
-    where
-        I: IntoIterator<Item = EntryOf<TypeConfig>> + OptionalSend,
-        I::IntoIter: OptionalSend,
-    {
-        let tx = self.db.begin_write().map_err(ioe)?;
-        {
-            let mut t = tx.open_table(LOG).map_err(ioe)?;
-            for e in entries {
-                t.insert(e.index(), serde_json::to_vec(&e).map_err(ioe)?.as_slice())
-                    .map_err(ioe)?;
-            }
-        }
-        tx.commit().map_err(ioe)?;
-        callback.io_completed(Ok(()));
-        Ok(())
-    }
-
-    async fn truncate_after(&mut self, last: Option<LogIdOf<TypeConfig>>) -> Result<(), io::Error> {
-        let from = last.map_or(0, |l| l.index() + 1);
-        let tx = self.db.begin_write().map_err(ioe)?;
-        tx.open_table(LOG)
-            .map_err(ioe)?
-            .retain(|k, _| k < from)
-            .map_err(ioe)?;
-        tx.commit().map_err(ioe)
-    }
-
-    async fn purge(&mut self, log_id: LogIdOf<TypeConfig>) -> Result<(), io::Error> {
-        put_meta(&self.db, "purged", &log_id)?;
-        let upto = log_id.index();
-        let tx = self.db.begin_write().map_err(ioe)?;
-        tx.open_table(LOG)
-            .map_err(ioe)?
-            .retain(|k, _| k > upto)
-            .map_err(ioe)?;
-        tx.commit().map_err(ioe)
     }
 }
 
@@ -280,6 +316,35 @@ impl RaftSnapshotBuilder<TypeConfig> for StateMachine {
     async fn build_snapshot(
         &mut self,
     ) -> Result<SnapshotOf<TypeConfig, Cursor<Vec<u8>>>, io::Error> {
+        let me = self.clone();
+        off(move || me.build()).await
+    }
+}
+
+impl StateMachine {
+    fn install(
+        &self,
+        meta: SnapshotMetaOf<TypeConfig>,
+        snapshot: Cursor<Vec<u8>>,
+    ) -> io::Result<()> {
+        let data: SnapshotData = serde_json::from_slice(snapshot.get_ref()).map_err(ioe)?;
+        let have = head(&self.dir)?;
+        if have > data.head {
+            return Err(ioe("snapshot is older than this member's directory"));
+        }
+        for ev in data.events.iter().filter(|e| e.seq > have) {
+            self.dir.replicate(ev).map_err(ioe)?;
+        }
+        let a = Applied {
+            log_id: meta.last_log_id,
+            membership: meta.last_membership.clone(),
+            head: head(&self.dir)?,
+        };
+        put_meta(&self.db, "applied", &a)?;
+        put_meta(&self.db, "snapshot", &SnapshotRecord { meta, head: a.head })
+    }
+
+    fn build(&self) -> io::Result<SnapshotOf<TypeConfig, Cursor<Vec<u8>>>> {
         let a: Applied = get_meta(&self.db, "applied")?.unwrap_or_default();
         let rec = SnapshotRecord {
             meta: SnapshotMetaOf::<TypeConfig> {
@@ -301,7 +366,8 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
     async fn applied_state(
         &mut self,
     ) -> Result<(Option<LogIdOf<TypeConfig>>, StoredMembershipOf<TypeConfig>), io::Error> {
-        let a: Applied = get_meta(&self.db, "applied")?.unwrap_or_default();
+        let db = self.db.clone();
+        let a: Applied = off(move || Ok(get_meta(&db, "applied")?.unwrap_or_default())).await?;
         Ok((a.log_id, a.membership))
     }
 
@@ -309,7 +375,8 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
     where
         S: Stream<Item = Result<EntryResponder<TypeConfig>, io::Error>> + Unpin + OptionalSend,
     {
-        let mut a: Applied = get_meta(&self.db, "applied")?.unwrap_or_default();
+        let db = self.db.clone();
+        let mut a: Applied = off(move || Ok(get_meta(&db, "applied")?.unwrap_or_default())).await?;
         while let Some((entry, responder)) = entries.try_next().await? {
             let log_id = entry.log_id();
             let out = match entry.payload {
@@ -324,8 +391,13 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                 }
             };
             a.log_id = Some(log_id);
-            a.head = head(&self.dir)?;
-            put_meta(&self.db, "applied", &a)?;
+            let (db, dir, mut rec) = (self.db.clone(), self.dir.clone(), a.clone());
+            a = off(move || {
+                rec.head = head(&dir)?;
+                put_meta(&db, "applied", &rec)?;
+                Ok(rec)
+            })
+            .await?;
             if let Some(r) = responder {
                 r.send(out);
             }
@@ -342,41 +414,20 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         meta: &SnapshotMetaOf<TypeConfig>,
         snapshot: Self::SnapshotData,
     ) -> Result<(), io::Error> {
-        let data: SnapshotData = serde_json::from_slice(snapshot.get_ref()).map_err(ioe)?;
-        let have = head(&self.dir)?;
-        if have > data.head {
-            return Err(ioe("snapshot is older than this member's directory"));
-        }
-        let dir = self.dir.clone();
-        blocking(move || {
-            for ev in data.events.iter().filter(|e| e.seq > have) {
-                dir.replicate(ev)?;
-            }
-            Ok(())
-        })
-        .await?;
-        let a = Applied {
-            log_id: meta.last_log_id,
-            membership: meta.last_membership.clone(),
-            head: head(&self.dir)?,
-        };
-        put_meta(&self.db, "applied", &a)?;
-        put_meta(
-            &self.db,
-            "snapshot",
-            &SnapshotRecord {
-                meta: meta.clone(),
-                head: a.head,
-            },
-        )
+        let (me, meta) = (self.clone(), meta.clone());
+        off(move || me.install(meta, snapshot)).await
     }
 
     async fn get_current_snapshot(
         &mut self,
     ) -> Result<Option<SnapshotOf<TypeConfig, Self::SnapshotData>>, io::Error> {
-        match get_meta::<SnapshotRecord>(&self.db, "snapshot")? {
-            Some(rec) => Ok(Some(self.snapshot_of(&rec)?)),
-            None => Ok(None),
-        }
+        let me = self.clone();
+        off(
+            move || match get_meta::<SnapshotRecord>(&me.db, "snapshot")? {
+                Some(rec) => Ok(Some(me.snapshot_of(&rec)?)),
+                None => Ok(None),
+            },
+        )
+        .await
     }
 }

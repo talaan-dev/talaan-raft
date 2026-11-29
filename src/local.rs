@@ -97,6 +97,17 @@ impl RaftNetworkV2<TypeConfig> for LocalClient {
             .map_err(|e| RPCError::Unreachable(unreachable(e)))
     }
 
+    async fn pre_vote(
+        &mut self,
+        rpc: VoteRequest<TypeConfig>,
+        _: RPCOption,
+    ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
+        let peer = self.peer()?;
+        peer.pre_vote(rpc)
+            .await
+            .map_err(|e| RPCError::Unreachable(unreachable(e)))
+    }
+
     async fn full_snapshot(
         &mut self,
         vote: VoteOf<TypeConfig>,

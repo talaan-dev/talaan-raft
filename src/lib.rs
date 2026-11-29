@@ -51,6 +51,10 @@ openraft::declare_raft_types!(
         D = Batch,
         R = Vec<DirectoryEvent>,
         Node = Member,
+        // Standard Raft: one leader per term. The default ("advanced") orders leaders of the
+        // same term by node id, so a restarted member with a higher id could depose a healthy
+        // leader without raising the term (the failover test caught it).
+        LeaderId = openraft::impls::leader_id_std::LeaderId<Self::Term, Self::NodeId>,
 );
 
 pub type TalaanRaft = Raft<TypeConfig, StateMachine>;
@@ -106,12 +110,17 @@ impl Cluster {
             openraft::network::NetSnapshot<TypeConfig, SnapshotData = std::io::Cursor<Vec<u8>>>,
     {
         let every = self.shared.snapshot_every.get().copied().unwrap_or(10_000);
-        let (log, sm) = store::open(&data_dir.join("raft.redb"), dir)?;
+        let path = data_dir.join("raft.redb");
+        let (log, sm) = tokio::task::spawn_blocking(move || store::open(&path, dir))
+            .await
+            .map_err(|e| e.to_string())??;
         let config = openraft::Config {
             cluster_name: "talaan".into(),
             heartbeat_interval: 100,
             election_timeout_min: 500,
             election_timeout_max: 1000,
+            // A member that restarts or is cut off must not depose a healthy leader.
+            enable_pre_vote: Some(true),
             snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(every),
             max_in_snapshot_log_to_keep: every / 10,
             ..Default::default()
@@ -133,6 +142,12 @@ impl Cluster {
     /// with the same list at every start: once the cluster exists it does nothing.
     pub async fn form(&self, members: BTreeMap<u64, Member>) -> Result<(), String> {
         let raft = self.raft().ok_or("cluster not started")?;
+        if !members.contains_key(&self.shared.id) {
+            return Err(format!(
+                "member {} is not in the member list; a new member must be added with `cluster add`, not formed",
+                self.shared.id
+            ));
+        }
         let initialized = || async { raft.is_initialized().await.map_err(|e| e.to_string()) };
         if initialized().await? {
             return Ok(());

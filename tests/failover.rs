@@ -24,10 +24,6 @@ fn member(id: u64) -> Member {
     }
 }
 
-async fn boot(id: u64, data: &Path, net: &LocalNetwork) -> Node {
-    boot_c(id, data, net).await.0
-}
-
 async fn boot_c(id: u64, data: &Path, net: &LocalNetwork) -> (Node, Cluster) {
     let store = talaan_store_redb::RedbStore::open(&data.join("talaan.redb")).unwrap();
     let cluster = Cluster::new(id);
@@ -99,6 +95,10 @@ async fn write(dir: &Arc<Directory>, uid: &str) -> Result<DirectoryEvent, DirErr
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn elect_write_fail_over_and_catch_up() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_env("TEST_LOG"))
+        .with_test_writer()
+        .try_init();
     let tmp: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     let net = LocalNetwork::default();
     let mut nodes = Vec::new();
@@ -158,13 +158,38 @@ async fn elect_write_fail_over_and_catch_up() {
         until("survivors to agree", || (log(&n.dir) == want).then_some(())).await;
     }
 
-    // The dead member restarts from its own files and catches up.
-    let back = boot(dead_id, tmp[(dead_id - 1) as usize].path(), &net).await;
+    // The dead member restarts from its own files and catches up, without deposing the
+    // healthy leader (pre-vote): the term and the leader stay the same.
+    let before = talaan_raft::status(&nodes[l2].raft);
+    let (back, back_cluster) = boot_c(dead_id, tmp[(dead_id - 1) as usize].path(), &net).await;
+    let mut only_others = BTreeMap::new();
+    only_others.insert(99, member(99));
+    assert!(
+        back_cluster.form(only_others).await.is_err(),
+        "a member not in the list can't form"
+    );
     until("the restarted member to catch up", || {
         (log(&back.dir) == want).then_some(())
     })
     .await;
     assert!(want.iter().any(|e| e.dn.starts_with("uid=bob")));
+    tokio::time::sleep(Duration::from_secs(2)).await; // several election timeouts
+    let after = talaan_raft::status(&nodes[l2].raft);
+    if after.term != before.term {
+        for n in nodes.iter().chain([&back]) {
+            let m = n.raft.metrics();
+            let m = m.borrow_watched();
+            eprintln!(
+                "DIAG node {} state {:?} term {} vote {} leader {:?} last_log {:?}",
+                m.id, m.state, m.current_term, m.vote, m.current_leader, m.last_log_index
+            );
+        }
+    }
+    assert_eq!(
+        (after.term, after.leader),
+        (before.term, before.leader),
+        "no needless election"
+    );
     let st = talaan_raft::status(&back.raft);
     assert_eq!(st.voters, vec![1, 2, 3]);
     assert!(st.leader.is_some_and(|l| l != dead_id));
