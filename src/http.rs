@@ -43,6 +43,8 @@ pub fn router(raft: TalaanRaft, secret: String) -> Router {
         .route("/raft/vote", post(vote))
         .route("/raft/snapshot", post(snapshot))
         .route("/raft/status", axum::routing::get(status))
+        .route("/raft/members", post(add_member))
+        .route("/raft/members/{id}", axum::routing::delete(remove_member))
         .with_state(Arc::new(Srv { raft, secret }))
 }
 
@@ -99,6 +101,49 @@ async fn status(State(s): State<Arc<Srv>>, h: HeaderMap) -> Response {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     Json(crate::status(&s.raft)).into_response()
+}
+
+/// `POST /raft/members` body.
+#[derive(Serialize, Deserialize)]
+pub struct AddMember {
+    pub id: u64,
+    pub member: Member,
+    #[serde(default = "yes")]
+    pub voter: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn membership(r: Result<crate::Status, crate::MemberError>) -> Response {
+    match r {
+        Ok(st) => Json(st).into_response(),
+        // 409 with the leader, so a client can retry there.
+        Err(e @ crate::MemberError::NotLeader(_)) => {
+            (StatusCode::CONFLICT, Json(e)).into_response()
+        }
+        Err(e) => (StatusCode::UNPROCESSABLE_ENTITY, Json(e)).into_response(),
+    }
+}
+
+async fn add_member(State(s): State<Arc<Srv>>, h: HeaderMap, body: Bytes) -> Response {
+    let b: AddMember = match parse(&s, &h, &body) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    membership(crate::add_member(&s.raft, b.id, b.member, b.voter).await)
+}
+
+async fn remove_member(
+    State(s): State<Arc<Srv>>,
+    h: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<u64>,
+) -> Response {
+    if !authorized(&s, &h) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    membership(crate::remove_member(&s.raft, id).await)
 }
 
 async fn vote(State(s): State<Arc<Srv>>, h: HeaderMap, body: Bytes) -> Response {

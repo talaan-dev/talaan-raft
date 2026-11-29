@@ -8,6 +8,18 @@ change history. The leader validates each write; a majority agrees on it through
 new one in about a second, and no acknowledged write is lost. Writes sent to a follower get an LDAP referral to the
 leader. See [DESIGN.md](DESIGN.md).
 
-Status: in development (in-process cluster tested; HTTP transport and `talaan cluster` CLI next).
+## HTTP API (Bearer cluster secret)
+
+| Route | Does |
+|---|---|
+| `POST /raft/append`, `/raft/vote`, `/raft/snapshot` | Raft between members |
+| `GET /raft/status` | id, state, leader, term, voters, members |
+| `POST /raft/members` `{"id", "member": {raft_url, ldap_url, api_url}, "voter": true}` | add a member (it copies the directory first, then votes; `voter: false` makes a read replica) |
+| `DELETE /raft/members/{id}` | remove a member (the last voter can't be removed) |
+
+Membership changes run on the leader; any other member answers 409 with the leader to retry at.
+Never re-add a removed id with empty data: give it a new id.
+
+Status: in development. Wiring into the `talaan` binary is in progress.
 
 License: Apache-2.0

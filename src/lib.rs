@@ -186,6 +186,81 @@ pub fn status(raft: &TalaanRaft) -> Status {
     }
 }
 
+/// Why a membership change did not happen.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum MemberError {
+    /// Only the leader changes membership; ask this member (None: no leader yet).
+    NotLeader(Option<Member>),
+    Refused(String),
+}
+
+impl fmt::Display for MemberError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        match self {
+            MemberError::NotLeader(Some(m)) => write!(f, "not the leader; ask {}", m.raft_url),
+            MemberError::NotLeader(None) => write!(f, "no leader elected yet"),
+            MemberError::Refused(m) => f.write_str(m),
+        }
+    }
+}
+
+fn member_err(
+    e: openraft::errors::RaftError<TypeConfig, openraft::errors::ClientWriteError<TypeConfig>>,
+) -> MemberError {
+    match e.forward_to_leader() {
+        Some(f) => MemberError::NotLeader(f.leader_node.clone()),
+        None => MemberError::Refused(e.to_string()),
+    }
+}
+
+/// Add a member: it first copies the directory as a learner (this waits until it has caught
+/// up), then, when `voter`, it becomes a voter. A non-voter is a read replica that never votes.
+/// Run on the leader.
+pub async fn add_member(
+    raft: &TalaanRaft,
+    id: u64,
+    member: Member,
+    voter: bool,
+) -> Result<Status, MemberError> {
+    let now = status(raft);
+    if now.members.get(&id).is_some_and(|m| *m != member) {
+        return Err(MemberError::Refused(format!(
+            "member {id} already exists with other addresses; remove it first"
+        )));
+    }
+    raft.add_learner(id, member, true)
+        .await
+        .map_err(member_err)?;
+    if voter {
+        let ids = std::collections::BTreeSet::from([id]);
+        raft.change_membership(openraft::ChangeMembers::AddVoterIds(ids), false)
+            .await
+            .map_err(member_err)?;
+    }
+    Ok(status(raft))
+}
+
+/// Remove a member (voter or not). Its data stays on disk; never re-add it under the same id
+/// with empty data. Run on the leader.
+pub async fn remove_member(raft: &TalaanRaft, id: u64) -> Result<Status, MemberError> {
+    let now = status(raft);
+    let ids = std::collections::BTreeSet::from([id]);
+    let change = if now.voters.contains(&id) {
+        if now.voters.len() == 1 {
+            return Err(MemberError::Refused("cannot remove the last voter".into()));
+        }
+        openraft::ChangeMembers::RemoveVoters(ids)
+    } else if now.members.contains_key(&id) {
+        openraft::ChangeMembers::RemoveNodes(ids)
+    } else {
+        return Err(MemberError::Refused(format!("no member {id}")));
+    };
+    raft.change_membership(change, false)
+        .await
+        .map_err(member_err)?;
+    Ok(status(raft))
+}
+
 fn leader(raft: &TalaanRaft) -> Option<(u64, Member)> {
     let m = raft.metrics();
     let m = m.borrow_watched();

@@ -127,8 +127,8 @@ so `consensus()` can exist first.
 
 - Linearizable reads. Follower reads can be a few milliseconds stale. Time-travel reads by
   `seq` are exact.
-- Membership changes beyond add or remove one member at a time (openraft's joint consensus
-  covers it; the CLI exposes the simple case).
+- Membership changes beyond one member at a time (the API adds or removes one; openraft
+  handles the joint consensus).
 - Multi-region tuning.
 
 ## Tests

@@ -250,12 +250,35 @@ async fn over_http_a_late_member_catches_up_from_a_snapshot() {
     })
     .await;
 
-    // Member 3 joins as a learner and must be sent a snapshot.
-    nodes[l]
-        .raft
-        .add_learner(3, members[&3].clone(), true)
+    // Member 3 joins through the API and must be sent a snapshot. A follower sends us on to
+    // the leader.
+    let http = reqwest::Client::new();
+    let add = serde_json::json!({ "id": 3, "member": members[&3] });
+    let follower = &members[&nodes[1 - l].id].raft_url;
+    let r = http
+        .post(format!("{follower}/raft/members"))
+        .bearer_auth(SECRET)
+        .json(&add)
+        .send()
         .await
         .unwrap();
+    assert_eq!(r.status(), 409);
+    let e: talaan_raft::MemberError = r.json().await.unwrap();
+    assert_eq!(
+        e,
+        talaan_raft::MemberError::NotLeader(Some(members[&nodes[l].id].clone()))
+    );
+    let leader_url = &members[&nodes[l].id].raft_url;
+    let r = http
+        .post(format!("{leader_url}/raft/members"))
+        .bearer_auth(SECRET)
+        .json(&add)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let st: talaan_raft::Status = r.json().await.unwrap();
+    assert_eq!(st.voters, vec![1, 2, 3]);
     let want = log(&nodes[l].dir);
     until("the late member to catch up", || {
         (log(&nodes[2].dir) == want).then_some(())
@@ -265,4 +288,26 @@ async fn over_http_a_late_member_catches_up_from_a_snapshot() {
         nodes[2].raft.metrics().borrow_watched().snapshot.is_some(),
         "caught up via a snapshot"
     );
+
+    // Remove it again; the other two keep taking writes. Unknown members are refused.
+    let r = http
+        .delete(format!("{leader_url}/raft/members/3"))
+        .bearer_auth(SECRET)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let st: talaan_raft::Status = r.json().await.unwrap();
+    assert_eq!(st.voters, vec![1, 2]);
+    assert!(!st.members.contains_key(&3));
+    let l = leader(&nodes[..2].iter().collect::<Vec<_>>()).await;
+    write(&nodes[l].dir, "after-removal").await.unwrap();
+    let url = &members[&nodes[l].id].raft_url;
+    let r = http
+        .delete(format!("{url}/raft/members/99"))
+        .bearer_auth(SECRET)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 422);
 }
