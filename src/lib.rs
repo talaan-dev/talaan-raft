@@ -1,0 +1,207 @@
+//! Automatic failover for Talaan: several directory servers form one Raft cluster.
+//!
+//! Talaan's core validates a write on the leader, then hands the resulting batch of events to
+//! the [`Consensus`] port. This crate is that port's adapter: it agrees on the batch with a
+//! majority through openraft, and every member applies it with `Directory::apply_committed`.
+//! The Raft log lives in its own small redb file. Talaan's event log is the state machine, so it
+//! only ever holds committed writes, and a member can lag behind but never has to roll back.
+//!
+//! The network is openraft's `RaftNetworkFactory` port. [`local::LocalNetwork`] connects members
+//! in one process (for tests); an HTTP adapter connects real servers.
+
+pub mod local;
+mod store;
+
+use openraft::Raft;
+use openraft::rt::WatchReceiver;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+use talaan_core::{Consensus, DirError, Directory, DirectoryEvent, PendingEvent};
+
+pub use store::{LogStore, StateMachine};
+
+/// How to reach a member.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Member {
+    /// Where peers send Raft messages.
+    pub raft_url: String,
+    /// Sent to clients as the LDAP referral while this member leads.
+    pub ldap_url: String,
+    /// Talaan's HTTP API on this member (failed-login reports go to the leader's).
+    pub api_url: String,
+}
+
+/// One directory operation with its side effects, as the leader validated it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Batch(pub Vec<PendingEvent>);
+
+impl fmt::Display for Batch {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "batch of {} events", self.0.len())
+    }
+}
+
+openraft::declare_raft_types!(
+    pub TypeConfig:
+        D = Batch,
+        R = Vec<DirectoryEvent>,
+        Node = Member,
+);
+
+pub type TalaanRaft = Raft<TypeConfig, StateMachine>;
+
+struct Shared {
+    id: u64,
+    raft: OnceLock<TalaanRaft>,
+    rt: OnceLock<tokio::runtime::Handle>,
+    write_timeout: Duration,
+}
+
+/// One member of a cluster. Create it, give [`Cluster::consensus`] to the `Directory`, then
+/// [`Cluster::start`] it with that `Directory`.
+pub struct Cluster {
+    shared: Arc<Shared>,
+}
+
+impl Cluster {
+    /// `id` must be unique and never reused for a member that starts from empty data.
+    pub fn new(id: u64) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                id,
+                raft: OnceLock::new(),
+                rt: OnceLock::new(),
+                write_timeout: Duration::from_secs(10),
+            }),
+        }
+    }
+
+    pub fn consensus(&self) -> Arc<dyn Consensus> {
+        Arc::new(RaftConsensus(self.shared.clone()))
+    }
+
+    /// Open `raft.redb` in `data_dir` and join the network. Call once, inside a Tokio runtime.
+    pub async fn start<N>(
+        &self,
+        dir: Arc<Directory>,
+        data_dir: &Path,
+        network: N,
+    ) -> Result<TalaanRaft, String>
+    where
+        N: openraft::RaftNetworkFactory<TypeConfig>,
+        N::Network:
+            openraft::network::NetSnapshot<TypeConfig, SnapshotData = std::io::Cursor<Vec<u8>>>,
+    {
+        let (log, sm) = store::open(&data_dir.join("raft.redb"), dir)?;
+        let config = openraft::Config {
+            cluster_name: "talaan".into(),
+            heartbeat_interval: 100,
+            election_timeout_min: 500,
+            election_timeout_max: 1000,
+            snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(10_000),
+            max_in_snapshot_log_to_keep: 1_000,
+            ..Default::default()
+        }
+        .validate()
+        .map_err(|e| e.to_string())?;
+        let raft = Raft::new(self.shared.id, Arc::new(config), network, log, sm)
+            .await
+            .map_err(|e| e.to_string())?;
+        let _ = self.shared.rt.set(tokio::runtime::Handle::current());
+        self.shared
+            .raft
+            .set(raft.clone())
+            .map_err(|_| "cluster already started".to_string())?;
+        Ok(raft)
+    }
+
+    pub fn raft(&self) -> Option<&TalaanRaft> {
+        self.shared.raft.get()
+    }
+
+    /// The current leader's member record, when there is one.
+    pub fn leader(&self) -> Option<Member> {
+        leader(self.shared.raft.get()?).map(|(_, m)| m)
+    }
+}
+
+fn leader(raft: &TalaanRaft) -> Option<(u64, Member)> {
+    let m = raft.metrics();
+    let m = m.borrow_watched();
+    let id = m.current_leader?;
+    let node = m
+        .membership_config
+        .nodes()
+        .find(|(n, _)| **n == id)?
+        .1
+        .clone();
+    Some((id, node))
+}
+
+struct RaftConsensus(Arc<Shared>);
+
+impl RaftConsensus {
+    fn raft(&self) -> Result<&TalaanRaft, DirError> {
+        self.0
+            .raft
+            .get()
+            .ok_or_else(|| DirError::Unavailable("cluster not started".into()))
+    }
+}
+
+fn not_leader(leader: Option<Member>) -> DirError {
+    match leader {
+        Some(m) => DirError::Referral(m.ldap_url),
+        None => DirError::Unavailable("no cluster leader elected yet".into()),
+    }
+}
+
+impl Consensus for RaftConsensus {
+    fn writable(&self) -> Result<(), DirError> {
+        let raft = self.raft()?;
+        let (is_me, ready) = {
+            let m = raft.metrics();
+            let m = m.borrow_watched();
+            let is_me = m.current_leader == Some(self.0.id);
+            // A new leader validates against its own state, so it waits until it has applied
+            // an entry of its own term (the blank entry it writes on election).
+            let ready = m
+                .last_applied
+                .as_ref()
+                .is_some_and(|a| a.committed_leader_id().term == m.current_term);
+            (is_me, ready)
+        };
+        match (is_me, ready) {
+            (true, true) => Ok(()),
+            (true, false) => Err(DirError::Unavailable("new leader is catching up".into())),
+            (false, _) => Err(not_leader(leader(raft).map(|(_, m)| m))),
+        }
+    }
+
+    fn propose(&self, batch: Vec<PendingEvent>) -> Result<Vec<DirectoryEvent>, DirError> {
+        let raft = self.raft()?.clone();
+        let rt = self
+            .0
+            .rt
+            .get()
+            .ok_or_else(|| DirError::Unavailable("cluster not started".into()))?;
+        let timeout = self.0.write_timeout;
+        // Called on a blocking thread (Directory writes run there), so block_on is allowed.
+        let r = rt.block_on(async move {
+            tokio::time::timeout(timeout, raft.client_write(Batch(batch))).await
+        });
+        match r {
+            Ok(Ok(resp)) => Ok(resp.data),
+            Ok(Err(e)) => match e.forward_to_leader() {
+                Some(f) => Err(not_leader(f.leader_node.clone())),
+                None => Err(DirError::Unavailable(e.to_string())),
+            },
+            Err(_) => Err(DirError::Unavailable(
+                "no majority confirmed the write in time; it may still be applied".into(),
+            )),
+        }
+    }
+}

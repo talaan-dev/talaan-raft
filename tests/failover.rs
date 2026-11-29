@@ -1,0 +1,154 @@
+//! Three members in one process: elect, write, fail over, restart, compare logs.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use talaan_core::{DirError, Directory, DirectoryEvent, Entry, Principal};
+use talaan_raft::{Cluster, Member, TalaanRaft, local::LocalNetwork};
+
+const SUFFIX: &str = "dc=example,dc=org";
+
+struct Node {
+    id: u64,
+    dir: Arc<Directory>,
+    raft: TalaanRaft,
+}
+
+fn member(id: u64) -> Member {
+    Member {
+        raft_url: format!("local://{id}"),
+        ldap_url: format!("ldap://n{id}:389"),
+        api_url: format!("http://n{id}:8080"),
+    }
+}
+
+async fn boot(id: u64, data: &Path, net: &LocalNetwork) -> Node {
+    let store = talaan_store_redb::RedbStore::open(&data.join("talaan.redb")).unwrap();
+    let cluster = Cluster::new(id);
+    let dir = Arc::new(
+        Directory::new(
+            Arc::new(store),
+            vec![],
+            SUFFIX,
+            "cn=admin,dc=example,dc=org",
+            "pw",
+        )
+        .unwrap()
+        .with_consensus(cluster.consensus()),
+    );
+    let raft = cluster.start(dir.clone(), data, net.clone()).await.unwrap();
+    net.add(id, raft.clone());
+    Node { id, dir, raft }
+}
+
+async fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
+    let start = Instant::now();
+    loop {
+        if let Some(v) = f() {
+            return v;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "timed out waiting for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Wait for a leader among `nodes` that accepts writes; return its index.
+async fn leader(nodes: &[&Node]) -> usize {
+    until("a writable leader", || {
+        nodes.iter().position(|n| writable(&n.dir))
+    })
+    .await
+}
+
+fn writable(dir: &Directory) -> bool {
+    // A harmless write probe: modifying a missing entry fails *after* the writable check.
+    !matches!(
+        dir.delete(&admin(), "cn=probe,dc=nowhere"),
+        Err(DirError::Referral(_)) | Err(DirError::Unavailable(_))
+    )
+}
+
+fn admin() -> Principal {
+    Principal::Admin("cn=test".into())
+}
+
+fn log(dir: &Directory) -> Vec<DirectoryEvent> {
+    dir.store().events_after(0, usize::MAX).unwrap()
+}
+
+async fn write(dir: &Arc<Directory>, uid: &str) -> Result<DirectoryEvent, DirError> {
+    let dir = dir.clone();
+    let e = Entry::new(format!("uid={uid},ou=people,{SUFFIX}"))
+        .with("objectClass", &["top", "inetOrgPerson"])
+        .with("uid", &[uid])
+        .with("cn", &[uid])
+        .with("sn", &[uid]);
+    tokio::task::spawn_blocking(move || dir.add(&admin(), e))
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn elect_write_fail_over_and_catch_up() {
+    let tmp: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let net = LocalNetwork::default();
+    let mut nodes = Vec::new();
+    for (i, t) in tmp.iter().enumerate() {
+        nodes.push(boot(i as u64 + 1, t.path(), &net).await);
+    }
+    let all: BTreeMap<u64, Member> = (1..=3).map(|id| (id, member(id))).collect();
+    nodes[0].raft.initialize(all).await.unwrap();
+
+    // Elect, bootstrap through the leader, write.
+    let l = leader(&nodes.iter().collect::<Vec<_>>()).await;
+    let d = nodes[l].dir.clone();
+    tokio::task::spawn_blocking(move || d.bootstrap(&[SUFFIX.to_string()]))
+        .await
+        .unwrap()
+        .unwrap();
+    write(&nodes[l].dir, "alice").await.unwrap();
+
+    // A follower refers writes to the leader's LDAP URL.
+    let f = (l + 1) % 3;
+    match write(&nodes[f].dir, "mallory").await {
+        Err(DirError::Referral(url)) => assert_eq!(url, member(nodes[l].id).ldap_url),
+        other => panic!("expected a referral, got {other:?}"),
+    }
+
+    // Every member ends with the same log.
+    let want = log(&nodes[l].dir);
+    assert!(want.len() >= 4, "suffix, two OUs and alice");
+    for n in &nodes {
+        until("followers to catch up", || {
+            (log(&n.dir) == want).then_some(())
+        })
+        .await;
+    }
+
+    // Kill the leader: the other two elect a new one and keep taking writes.
+    let dead = nodes.remove(l);
+    net.remove(dead.id);
+    dead.raft.shutdown().await.unwrap();
+    let dead_id = dead.id;
+    drop(dead);
+    let l2 = leader(&nodes.iter().collect::<Vec<_>>()).await;
+    assert_ne!(nodes[l2].id, dead_id);
+    write(&nodes[l2].dir, "bob").await.unwrap();
+    let want = log(&nodes[l2].dir);
+    for n in &nodes {
+        until("survivors to agree", || (log(&n.dir) == want).then_some(())).await;
+    }
+
+    // The dead member restarts from its own files and catches up.
+    let back = boot(dead_id, tmp[(dead_id - 1) as usize].path(), &net).await;
+    until("the restarted member to catch up", || {
+        (log(&back.dir) == want).then_some(())
+    })
+    .await;
+    assert!(want.iter().any(|e| e.dn.starts_with("uid=bob")));
+    assert!(!want.iter().any(|e| e.dn.starts_with("uid=mallory")));
+}
