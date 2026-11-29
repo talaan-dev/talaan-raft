@@ -9,6 +9,7 @@
 //! The network is openraft's `RaftNetworkFactory` port. [`local::LocalNetwork`] connects members
 //! in one process (for tests); an HTTP adapter connects real servers.
 
+pub mod http;
 pub mod local;
 mod store;
 
@@ -58,6 +59,7 @@ struct Shared {
     raft: OnceLock<TalaanRaft>,
     rt: OnceLock<tokio::runtime::Handle>,
     write_timeout: Duration,
+    snapshot_every: OnceLock<u64>,
 }
 
 /// One member of a cluster. Create it, give [`Cluster::consensus`] to the `Directory`, then
@@ -75,8 +77,15 @@ impl Cluster {
                 raft: OnceLock::new(),
                 rt: OnceLock::new(),
                 write_timeout: Duration::from_secs(10),
+                snapshot_every: OnceLock::new(),
             }),
         }
+    }
+
+    /// Snapshot (and drop older Raft log entries) every `n` entries instead of every 10 000.
+    pub fn with_snapshot_every(self, n: u64) -> Self {
+        let _ = self.shared.snapshot_every.set(n);
+        self
     }
 
     pub fn consensus(&self) -> Arc<dyn Consensus> {
@@ -95,14 +104,15 @@ impl Cluster {
         N::Network:
             openraft::network::NetSnapshot<TypeConfig, SnapshotData = std::io::Cursor<Vec<u8>>>,
     {
+        let every = self.shared.snapshot_every.get().copied().unwrap_or(10_000);
         let (log, sm) = store::open(&data_dir.join("raft.redb"), dir)?;
         let config = openraft::Config {
             cluster_name: "talaan".into(),
             heartbeat_interval: 100,
             election_timeout_min: 500,
             election_timeout_max: 1000,
-            snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(10_000),
-            max_in_snapshot_log_to_keep: 1_000,
+            snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(every),
+            max_in_snapshot_log_to_keep: every / 10,
             ..Default::default()
         }
         .validate()

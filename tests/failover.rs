@@ -1,5 +1,6 @@
 //! Three members in one process: elect, write, fail over, restart, compare logs.
 
+use openraft::rt::WatchReceiver;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -151,4 +152,94 @@ async fn elect_write_fail_over_and_catch_up() {
     .await;
     assert!(want.iter().any(|e| e.dn.starts_with("uid=bob")));
     assert!(!want.iter().any(|e| e.dn.starts_with("uid=mallory")));
+}
+
+/// Real sockets: members talk over HTTP; a member added late catches up from a snapshot
+/// because the leader has already dropped the older Raft log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn over_http_a_late_member_catches_up_from_a_snapshot() {
+    const SECRET: &str = "s3cret-cluster";
+    let tmp: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
+    let mut nodes = Vec::new();
+    let mut members = BTreeMap::new();
+    for (i, t) in tmp.iter().enumerate() {
+        let id = i as u64 + 1;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let store = talaan_store_redb::RedbStore::open(&t.path().join("talaan.redb")).unwrap();
+        let cluster = Cluster::new(id).with_snapshot_every(5);
+        let dir = Arc::new(
+            Directory::new(
+                Arc::new(store),
+                vec![],
+                SUFFIX,
+                "cn=admin,dc=example,dc=org",
+                "pw",
+            )
+            .unwrap()
+            .with_consensus(cluster.consensus()),
+        );
+        let net = talaan_raft::http::HttpNetwork::new(SECRET.into());
+        let raft = cluster.start(dir.clone(), t.path(), net).await.unwrap();
+        let app = talaan_raft::http::router(raft.clone(), SECRET.into());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        members.insert(
+            id,
+            Member {
+                raft_url: url,
+                ldap_url: format!("ldap://n{id}:389"),
+                api_url: String::new(),
+            },
+        );
+        nodes.push(Node { id, dir, raft });
+    }
+
+    // A wrong secret is refused.
+    let r = reqwest::Client::new()
+        .post(format!("{}/raft/vote", members[&1].raft_url))
+        .bearer_auth("wrong")
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+
+    // Two voters first; write enough that the old log is purged.
+    let two: BTreeMap<u64, Member> = members
+        .iter()
+        .take(2)
+        .map(|(k, v)| (*k, v.clone()))
+        .collect();
+    nodes[0].raft.initialize(two).await.unwrap();
+    let l = leader(&nodes[..2].iter().collect::<Vec<_>>()).await;
+    let d = nodes[l].dir.clone();
+    tokio::task::spawn_blocking(move || d.bootstrap(&[SUFFIX.to_string()]))
+        .await
+        .unwrap()
+        .unwrap();
+    for i in 0..20 {
+        write(&nodes[l].dir, &format!("user{i}")).await.unwrap();
+    }
+    until("the leader to purge old log entries", || {
+        let m = nodes[l].raft.metrics();
+        let p = m.borrow_watched().purged;
+        p.is_some_and(|p| p.index > 0).then_some(())
+    })
+    .await;
+
+    // Member 3 joins as a learner and must be sent a snapshot.
+    nodes[l]
+        .raft
+        .add_learner(3, members[&3].clone(), true)
+        .await
+        .unwrap();
+    let want = log(&nodes[l].dir);
+    until("the late member to catch up", || {
+        (log(&nodes[2].dir) == want).then_some(())
+    })
+    .await;
+    assert!(
+        nodes[2].raft.metrics().borrow_watched().snapshot.is_some(),
+        "caught up via a snapshot"
+    );
 }

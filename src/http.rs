@@ -1,0 +1,227 @@
+//! Raft between real servers over HTTP: `POST /raft/{append,vote,snapshot}` with JSON bodies,
+//! authenticated by a shared cluster secret (`Authorization: Bearer <secret>`). Serve it on a
+//! TLS listener, or on a private network only: the secret travels in every request.
+
+use crate::{Member, TalaanRaft, TypeConfig};
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::State,
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::post,
+};
+use openraft::alias::{SnapshotMetaOf, SnapshotOf, VoteOf};
+use openraft::errors::{NetworkError, RPCError, ReplicationClosed, StreamingError, Unreachable};
+use openraft::network::{RPCOption, RaftNetworkFactory, v2::RaftNetworkV2};
+use openraft::raft::{
+    AppendEntriesRequest, AppendResult, SnapshotResponse, StreamAppendResult, VoteRequest,
+    VoteResponse,
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::future::Future;
+use std::io::Cursor;
+use std::sync::Arc;
+
+#[derive(Serialize, Deserialize)]
+struct SnapshotBody {
+    vote: VoteOf<TypeConfig>,
+    meta: SnapshotMetaOf<TypeConfig>,
+    /// The snapshot is JSON already (see store.rs), so it travels as a string.
+    data: String,
+}
+
+struct Srv {
+    raft: TalaanRaft,
+    secret: String,
+}
+
+/// Routes to merge into the server's HTTP listener.
+pub fn router(raft: TalaanRaft, secret: String) -> Router {
+    Router::new()
+        .route("/raft/append", post(append))
+        .route("/raft/vote", post(vote))
+        .route("/raft/snapshot", post(snapshot))
+        .with_state(Arc::new(Srv { raft, secret }))
+}
+
+fn authorized(s: &Srv, h: &HeaderMap) -> bool {
+    let given = h
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+    // Constant time, so the secret can't be guessed byte by byte from response timing.
+    !s.secret.is_empty()
+        && given.len() == s.secret.len()
+        && given
+            .bytes()
+            .zip(s.secret.bytes())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
+}
+
+/// Check the secret before looking at the body.
+// The error is the Response we send anyway.
+#[allow(clippy::result_large_err)]
+fn parse<T: DeserializeOwned>(s: &Srv, h: &HeaderMap, body: &[u8]) -> Result<T, Response> {
+    if !authorized(s, h) {
+        return Err(StatusCode::UNAUTHORIZED.into_response());
+    }
+    serde_json::from_slice(body)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())
+}
+
+fn reply<T: Serialize, E: std::fmt::Display>(r: Result<T, E>) -> Response {
+    match r {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
+    }
+}
+
+async fn append(State(s): State<Arc<Srv>>, h: HeaderMap, body: Bytes) -> Response {
+    let req: AppendEntriesRequest<TypeConfig> = match parse(&s, &h, &body) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    // AppendResult has no serde; its hint-free twin does, and both convert with Into.
+    reply(
+        s.raft
+            .append_entries(req)
+            .await
+            .map(|r| -> StreamAppendResult<TypeConfig> { r.map_err(Into::into) }),
+    )
+}
+
+async fn vote(State(s): State<Arc<Srv>>, h: HeaderMap, body: Bytes) -> Response {
+    let req: VoteRequest<TypeConfig> = match parse(&s, &h, &body) {
+        Ok(r) => r,
+        Err(r) => return r,
+    };
+    reply(s.raft.vote(req).await)
+}
+
+async fn snapshot(State(s): State<Arc<Srv>>, h: HeaderMap, body: Bytes) -> Response {
+    let b: SnapshotBody = match parse(&s, &h, &body) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    let snap = SnapshotOf::<TypeConfig, Cursor<Vec<u8>>> {
+        meta: b.meta,
+        snapshot: Cursor::new(b.data.into_bytes()),
+    };
+    reply(s.raft.install_full_snapshot(b.vote, snap).await)
+}
+
+/// Sends Raft messages to the other members' `/raft/*` routes.
+#[derive(Clone)]
+pub struct HttpNetwork {
+    client: reqwest::Client,
+    secret: String,
+}
+
+impl HttpNetwork {
+    pub fn new(secret: String) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            secret,
+        }
+    }
+}
+
+pub struct HttpClient {
+    net: HttpNetwork,
+    base: String,
+}
+
+impl RaftNetworkFactory<TypeConfig> for HttpNetwork {
+    type Network = HttpClient;
+
+    async fn new_client(&mut self, _target: u64, node: &Member) -> HttpClient {
+        HttpClient {
+            net: self.clone(),
+            base: node.raft_url.trim_end_matches('/').to_string(),
+        }
+    }
+}
+
+enum Fail {
+    Down(reqwest::Error),
+    Other(String),
+}
+
+impl HttpClient {
+    async fn call<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+        option: &RPCOption,
+    ) -> Result<T, Fail> {
+        let r = self
+            .net
+            .client
+            .post(format!("{}/raft/{path}", self.base))
+            .bearer_auth(&self.net.secret)
+            .timeout(option.soft_ttl())
+            .json(body)
+            .send()
+            .await
+            .map_err(Fail::Down)?;
+        if !r.status().is_success() {
+            let status = r.status();
+            let text = r.text().await.unwrap_or_default();
+            return Err(Fail::Other(format!("{status}: {text}")));
+        }
+        r.json().await.map_err(|e| Fail::Other(e.to_string()))
+    }
+}
+
+fn rpc_err(f: Fail) -> RPCError<TypeConfig> {
+    match f {
+        Fail::Down(e) => RPCError::Unreachable(Unreachable::new(&e)),
+        Fail::Other(m) => RPCError::Network(NetworkError::from_string(m)),
+    }
+}
+
+impl RaftNetworkV2<TypeConfig> for HttpClient {
+    type SnapshotData = Cursor<Vec<u8>>;
+
+    async fn append_entries(
+        &mut self,
+        rpc: AppendEntriesRequest<TypeConfig>,
+        option: RPCOption,
+    ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
+        let r: StreamAppendResult<TypeConfig> =
+            self.call("append", &rpc, &option).await.map_err(rpc_err)?;
+        Ok(r.map_err(Into::into))
+    }
+
+    async fn vote(
+        &mut self,
+        rpc: VoteRequest<TypeConfig>,
+        option: RPCOption,
+    ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
+        self.call("vote", &rpc, &option).await.map_err(rpc_err)
+    }
+
+    async fn full_snapshot(
+        &mut self,
+        vote: VoteOf<TypeConfig>,
+        snapshot: SnapshotOf<TypeConfig, Cursor<Vec<u8>>>,
+        _cancel: impl Future<Output = ReplicationClosed> + Send + 'static,
+        option: RPCOption,
+    ) -> Result<SnapshotResponse<TypeConfig>, StreamingError<TypeConfig>> {
+        let body = SnapshotBody {
+            vote,
+            meta: snapshot.meta,
+            data: String::from_utf8(snapshot.snapshot.into_inner())
+                .map_err(|e| StreamingError::Network(NetworkError::new(&e)))?,
+        };
+        self.call("snapshot", &body, &option)
+            .await
+            .map_err(|f| match f {
+                Fail::Down(e) => StreamingError::Unreachable(Unreachable::new(&e)),
+                Fail::Other(m) => StreamingError::Network(NetworkError::from_string(m)),
+            })
+    }
+}
