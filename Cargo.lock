@@ -1558,8 +1558,8 @@ dependencies = [
 
 [[package]]
 name = "talaan-core"
-version = "0.3.0"
-source = "git+https://github.com/talaan-dev/talaan-core?tag=v0.3.0#60301e20cdf2bd27fb188c36607aa42be747b3f1"
+version = "0.4.0"
+source = "git+https://github.com/talaan-dev/talaan-core?tag=v0.4.0#de9fa2609e04533f474c9c063a55f445860eac97"
 dependencies = [
  "argon2",
  "base64",
@@ -1590,8 +1590,8 @@ dependencies = [
 
 [[package]]
 name = "talaan-store-redb"
-version = "0.3.0"
-source = "git+https://github.com/talaan-dev/talaan-store-redb?tag=v0.3.0#314d1922cf63735157b0f6f783ca0e9505c105b5"
+version = "0.4.0"
+source = "git+https://github.com/talaan-dev/talaan-store-redb?tag=v0.4.0#57a700de93e3fbdd69d4bd596a1c9079eee54c51"
 dependencies = [
  "redb",
  "serde",
