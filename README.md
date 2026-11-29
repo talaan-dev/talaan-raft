@@ -20,6 +20,6 @@ leader. See [DESIGN.md](DESIGN.md).
 Membership changes run on the leader; any other member answers 409 with the leader to retry at.
 Never re-add a removed id with empty data: give it a new id.
 
-Status: in development. Wiring into the `talaan` binary is in progress.
+Status: first release (0.3.0). Known limits: a cluster starts from empty data; snapshots are held in memory (fine up to ~100k changes).
 
 License: Apache-2.0

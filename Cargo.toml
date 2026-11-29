@@ -10,8 +10,7 @@ readme = "README.md"
 keywords = ["ldap", "directory", "talaan", "raft", "cluster"]
 
 [dependencies]
-# shortcut: tag v0.2.0 + local [patch] until core v0.3.0 is tagged (Consensus is new in 0.3.0).
-talaan-core = { version = "0.3.0", git = "https://github.com/talaan-dev/talaan-core", tag = "v0.2.0" }
+talaan-core = { version = "0.3.0", git = "https://github.com/talaan-dev/talaan-core", tag = "v0.3.0" }
 openraft = { version = "0.10.1", default-features = false, features = ["tokio-rt", "serde", "type-alias"] }
 redb = "5.0.0"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -23,7 +22,7 @@ reqwest = { version = "0.13.5", default-features = false, features = ["rustls", 
 tracing = "0.1.44"
 
 [dev-dependencies]
-talaan-store-redb = { version = "0.3.0", git = "https://github.com/talaan-dev/talaan-store-redb", tag = "v0.2.0" }
+talaan-store-redb = { version = "0.3.0", git = "https://github.com/talaan-dev/talaan-store-redb", tag = "v0.3.0" }
 tempfile = "3.27.0"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 openraft = { version = "0.10.1", default-features = false, features = ["tokio-rt", "serde", "type-alias"] }
