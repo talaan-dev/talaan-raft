@@ -25,6 +25,10 @@ fn member(id: u64) -> Member {
 }
 
 async fn boot(id: u64, data: &Path, net: &LocalNetwork) -> Node {
+    boot_c(id, data, net).await.0
+}
+
+async fn boot_c(id: u64, data: &Path, net: &LocalNetwork) -> (Node, Cluster) {
     let store = talaan_store_redb::RedbStore::open(&data.join("talaan.redb")).unwrap();
     let cluster = Cluster::new(id);
     let dir = Arc::new(
@@ -40,7 +44,7 @@ async fn boot(id: u64, data: &Path, net: &LocalNetwork) -> Node {
     );
     let raft = cluster.start(dir.clone(), data, net.clone()).await.unwrap();
     net.add(id, raft.clone());
-    Node { id, dir, raft }
+    (Node { id, dir, raft }, cluster)
 }
 
 async fn until<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
@@ -98,11 +102,21 @@ async fn elect_write_fail_over_and_catch_up() {
     let tmp: Vec<_> = (0..3).map(|_| tempfile::tempdir().unwrap()).collect();
     let net = LocalNetwork::default();
     let mut nodes = Vec::new();
+    let mut clusters = Vec::new();
     for (i, t) in tmp.iter().enumerate() {
-        nodes.push(boot(i as u64 + 1, t.path(), &net).await);
+        let (n, c) = boot_c(i as u64 + 1, t.path(), &net).await;
+        nodes.push(n);
+        clusters.push(c);
     }
     let all: BTreeMap<u64, Member> = (1..=3).map(|id| (id, member(id))).collect();
-    nodes[0].raft.initialize(all).await.unwrap();
+    // Every member forms the same cluster at start; only one initialisation takes effect.
+    for n in &nodes {
+        let c = talaan_raft::status(&n.raft);
+        assert_eq!(c.leader, None);
+    }
+    for c in &clusters {
+        c.form(all.clone()).await.unwrap();
+    }
 
     // Elect, bootstrap through the leader, write.
     let l = leader(&nodes.iter().collect::<Vec<_>>()).await;
@@ -151,6 +165,9 @@ async fn elect_write_fail_over_and_catch_up() {
     })
     .await;
     assert!(want.iter().any(|e| e.dn.starts_with("uid=bob")));
+    let st = talaan_raft::status(&back.raft);
+    assert_eq!(st.voters, vec![1, 2, 3]);
+    assert!(st.leader.is_some_and(|l| l != dead_id));
     assert!(!want.iter().any(|e| e.dn.starts_with("uid=mallory")));
 }
 
@@ -203,6 +220,12 @@ async fn over_http_a_late_member_catches_up_from_a_snapshot() {
         .await
         .unwrap();
     assert_eq!(r.status(), 401);
+    let r = reqwest::Client::new()
+        .get(format!("{}/raft/status", members[&1].raft_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401, "status needs the secret too");
 
     // Two voters first; write enough that the old log is purged.
     let two: BTreeMap<u64, Member> = members

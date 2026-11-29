@@ -42,6 +42,7 @@ pub fn router(raft: TalaanRaft, secret: String) -> Router {
         .route("/raft/append", post(append))
         .route("/raft/vote", post(vote))
         .route("/raft/snapshot", post(snapshot))
+        .route("/raft/status", axum::routing::get(status))
         .with_state(Arc::new(Srv { raft, secret }))
 }
 
@@ -91,6 +92,13 @@ async fn append(State(s): State<Arc<Srv>>, h: HeaderMap, body: Bytes) -> Respons
             .await
             .map(|r| -> StreamAppendResult<TypeConfig> { r.map_err(Into::into) }),
     )
+}
+
+async fn status(State(s): State<Arc<Srv>>, h: HeaderMap) -> Response {
+    if !authorized(&s, &h) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    Json(crate::status(&s.raft)).into_response()
 }
 
 async fn vote(State(s): State<Arc<Srv>>, h: HeaderMap, body: Bytes) -> Response {

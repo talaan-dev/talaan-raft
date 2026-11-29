@@ -16,6 +16,7 @@ mod store;
 use openraft::Raft;
 use openraft::rt::WatchReceiver;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -128,6 +129,22 @@ impl Cluster {
         Ok(raft)
     }
 
+    /// Form the cluster from a fixed member list, as in a StatefulSet. Call it on every member
+    /// with the same list at every start: once the cluster exists it does nothing.
+    pub async fn form(&self, members: BTreeMap<u64, Member>) -> Result<(), String> {
+        let raft = self.raft().ok_or("cluster not started")?;
+        let initialized = || async { raft.is_initialized().await.map_err(|e| e.to_string()) };
+        if initialized().await? {
+            return Ok(());
+        }
+        match raft.initialize(members).await {
+            Ok(()) => Ok(()),
+            // Another member formed it first.
+            Err(_) if initialized().await? => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     pub fn raft(&self) -> Option<&TalaanRaft> {
         self.shared.raft.get()
     }
@@ -135,6 +152,37 @@ impl Cluster {
     /// The current leader's member record, when there is one.
     pub fn leader(&self) -> Option<Member> {
         leader(self.shared.raft.get()?).map(|(_, m)| m)
+    }
+}
+
+/// What `GET /raft/status` reports.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Status {
+    pub id: u64,
+    /// Leader, Follower, Candidate or Learner.
+    pub state: String,
+    pub leader: Option<u64>,
+    pub term: u64,
+    pub last_applied: Option<u64>,
+    pub voters: Vec<u64>,
+    pub members: BTreeMap<u64, Member>,
+}
+
+pub fn status(raft: &TalaanRaft) -> Status {
+    let m = raft.metrics();
+    let m = m.borrow_watched();
+    Status {
+        id: m.id,
+        state: format!("{:?}", m.state),
+        leader: m.current_leader,
+        term: m.current_term,
+        last_applied: m.last_applied.as_ref().map(|l| l.index),
+        voters: m.membership_config.voter_ids().collect(),
+        members: m
+            .membership_config
+            .nodes()
+            .map(|(id, n)| (*id, n.clone()))
+            .collect(),
     }
 }
 
