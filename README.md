@@ -20,6 +20,13 @@ leader. See [DESIGN.md](DESIGN.md).
 Membership changes run on the leader; any other member answers 409 with the leader to retry at.
 Never re-add a removed id with empty data: give it a new id.
 
-Status: first release (0.3.0). Known limits: a cluster starts from empty data; snapshots are held in memory (fine up to ~100k changes).
+## From an existing server
+
+`talaan_raft::seed(&cluster, member, &old_store)` on the first member: it forms a cluster of one,
+replays the old server's log through Raft (same change numbers and times, so history and time
+travel carry over), and is safe to re-run. Then add the other members (`POST /raft/members`);
+they copy the data. Run it before the server takes client writes. Compacted logs can't seed.
+
+Known limit: snapshots are held in memory (fine up to ~100k changes).
 
 License: Apache-2.0

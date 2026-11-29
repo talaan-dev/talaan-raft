@@ -255,7 +255,7 @@ impl StateMachine {
         }
         if a.log_id.is_none() && a.head == 0 {
             return Err(ioe(
-                "the directory has data but this member has no Raft state: start cluster members from an empty directory",
+                "the directory has data but this member has no Raft state: start members from an empty directory, and bring old data in with seed (--seed-from)",
             ));
         }
         let next = a.log_id.as_ref().map_or(0, |l| l.index() + 1);

@@ -119,8 +119,8 @@ so `consensus()` can exist first.
 
 - `bootstrap()` writes the suffix and OUs. On a non-leader it now gets `Referral`, which it should
   ignore. On a fresh cluster only the first leader bootstraps.
-- Compaction (`talaan compact`, gaps in seq): v1 refuses compaction in cluster mode, unless it
-  keeps every event after the lowest member's head. Members that fall behind a compacted log
+- Existing data: `seed()` replays an old server's log through Raft on a cluster of one; others
+  are added afterwards. Compaction (gaps in seq) is refused in cluster mode for now. Members that fall behind a compacted log
   need a full-state snapshot install (`EntryStore` replace). That comes later.
 
 ## Not in v1

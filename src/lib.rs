@@ -11,6 +11,7 @@
 
 pub mod http;
 pub mod local;
+mod seed;
 mod store;
 
 use openraft::Raft;
@@ -19,10 +20,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 use talaan_core::{Consensus, DirError, Directory, DirectoryEvent, PendingEvent};
 
+pub use seed::seed;
 pub use store::{LogStore, StateMachine};
 
 /// How to reach a member.
@@ -65,6 +67,9 @@ struct Shared {
     rt: OnceLock<tokio::runtime::Handle>,
     write_timeout: Duration,
     snapshot_every: OnceLock<u64>,
+    // Weak: the Directory holds this cluster (as its Consensus), so a strong link back would
+    // be a cycle that never frees the store.
+    dir: OnceLock<Weak<Directory>>,
 }
 
 /// One member of a cluster. Create it, give [`Cluster::consensus`] to the `Directory`, then
@@ -83,6 +88,7 @@ impl Cluster {
                 rt: OnceLock::new(),
                 write_timeout: Duration::from_secs(10),
                 snapshot_every: OnceLock::new(),
+                dir: OnceLock::new(),
             }),
         }
     }
@@ -110,6 +116,7 @@ impl Cluster {
             openraft::network::NetSnapshot<TypeConfig, SnapshotData = std::io::Cursor<Vec<u8>>>,
     {
         let every = self.shared.snapshot_every.get().copied().unwrap_or(10_000);
+        let _ = self.shared.dir.set(Arc::downgrade(&dir));
         let path = data_dir.join("raft.redb");
         let (log, sm) = tokio::task::spawn_blocking(move || store::open(&path, dir))
             .await
@@ -158,6 +165,19 @@ impl Cluster {
             Err(_) if initialized().await? => Ok(()),
             Err(e) => Err(e.to_string()),
         }
+    }
+
+    pub fn id(&self) -> u64 {
+        self.shared.id
+    }
+
+    pub fn directory(&self) -> Option<Arc<Directory>> {
+        self.shared.dir.get()?.upgrade()
+    }
+
+    /// Ok when this member leads and may take writes now (the same check writes go through).
+    pub fn writable(&self) -> Result<(), DirError> {
+        RaftConsensus(self.shared.clone()).writable()
     }
 
     pub fn raft(&self) -> Option<&TalaanRaft> {

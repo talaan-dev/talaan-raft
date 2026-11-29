@@ -4,6 +4,17 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- `seed()`: start a cluster from an existing server's data. The seeding member forms a cluster of
+  one and replays the old event log through Raft, so change numbers, times and actors stay the
+  same (history and time travel carry over); members added afterwards copy it. Resumable,
+  refuses clusters with other voters or other data, and compacted (gapped) sources.
+
+### Fixed
+- A cycle between the cluster and its directory kept the store open after shutdown.
+
 ## [0.3.0] - 2026-11-30
 
 ### Added
@@ -15,5 +26,4 @@ All notable changes to this project are documented here. The format follows
   healthy leader. `form()` refuses a member list without this member.
 
 ### Known limits
-- A cluster starts from empty data (a `--seed` path for an existing server is planned).
 - Snapshots are held in memory as JSON (fine up to ~100k changes).
