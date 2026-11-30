@@ -45,7 +45,10 @@ pub fn router(raft: TalaanRaft, secret: String) -> Router {
         .route("/raft/snapshot", post(snapshot))
         .route("/raft/status", axum::routing::get(status))
         .route("/raft/members", post(add_member))
-        .route("/raft/members/{id}", axum::routing::delete(remove_member))
+        .route(
+            "/raft/members/{id}",
+            axum::routing::delete(remove_member).put(set_addresses),
+        )
         .with_state(Arc::new(Srv { raft, secret }))
 }
 
@@ -153,6 +156,20 @@ async fn remove_member(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     membership(crate::remove_member(&s.raft, id).await)
+}
+
+/// `PUT /raft/members/{id}` with a `Member` body: new addresses for an existing member.
+async fn set_addresses(
+    State(s): State<Arc<Srv>>,
+    h: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<u64>,
+    body: Bytes,
+) -> Response {
+    let m: Member = match parse(&s, &h, &body) {
+        Ok(m) => m,
+        Err(r) => return r,
+    };
+    membership(crate::set_addresses(&s.raft, id, m).await)
 }
 
 async fn vote(State(s): State<Arc<Srv>>, h: HeaderMap, body: Bytes) -> Response {
