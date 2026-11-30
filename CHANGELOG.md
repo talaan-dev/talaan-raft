@@ -4,12 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased] (0.5.0)
+## [0.5.0] - 2026-11-30
 
 ### Added
 - `forward::HttpForwarder` (talaan-core's `Forwarder`) and `forward::router` (`POST /raft/forward`): a
   follower sends writes to the leader and returns its answer. Retries only when the leader certainly did not run
-  the write; "may or may not" otherwise; "no leader reachable" within about 3 s. Needs talaan-core 0.4.3.
+  the write; "may or may not" when it was sent without an answer (a 400 = not applied); "no leader reachable" within about 3 s. Needs talaan-core 0.4.3.
 - `Cluster::runtime()`; `Cluster` is `Clone`.
 - `http::client(ca_pem)`, `http::client_builder(ca_pem)` and `HttpNetwork::with_ca(secret, ca_pem)`: `https://`
   raft URLs verified against a given CA only (rustls; built-in and system roots dropped).

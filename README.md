@@ -64,7 +64,8 @@ let app = talaan_raft::http::router(raft, secret.clone()).merge(talaan_raft::for
   reported as `Unavailable("… may or may not …")` and never retried, so it can't land twice.
 - No reachable leader within about 3 s: `Unavailable("no leader reachable")`.
 - Every request uses a fresh connection, so a dead leader shows up as "refused" rather than as a
-  half-used pooled connection.
+  half-used pooled connection. With TLS that costs a handshake per forwarded write: fine for
+  directory write rates, and it is what keeps "refused" a safe reason to retry.
 - The leader trusts the follower's `who` because of the cluster secret (the same trust as
   `/raft/append`): keep the Raft port on TLS and inside your network.
 - `forward` blocks: call Directory writes from a blocking thread (`spawn_blocking`), as every
