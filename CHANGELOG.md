@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `Cluster::is_new(data_dir)`: whether a member's Raft state never took part in a cluster (no vote, no log entry).
+  Use it for lost-data checks instead of "raft.redb exists": a start that fails after opening the store leaves the
+  file behind.
+
 ### Fixed
 - A member's Raft state now records its member id, and starting it under another id is refused
   ("this Raft state belongs to member 1, not 7"), e.g. after an `ordinal_ids` mapping is removed or
