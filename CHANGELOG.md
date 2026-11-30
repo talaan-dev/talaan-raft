@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [0.5.1] - Unreleased
+## [0.5.1] - 2026-12-01
 
 ### Security
 - **A member that joined late, or fell behind by more than the kept log, could never catch up** (found by Patrick).
