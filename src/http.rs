@@ -39,9 +39,10 @@ struct Srv {
 /// The largest snapshot or AppendEntries batch a member accepts by default. A snapshot is the
 /// whole event log in one body; axum's own default (2 MB) refused the snapshot of any real
 /// directory, so a member that joined late or fell behind could never catch up. A snapshot is
-/// held about three times in memory while it is installed, so this fits a 256 MiB pod; larger
+/// held about three times in memory while it is installed: at this limit that stays inside a
+/// 256 MiB pod, and a larger snapshot is refused (413) rather than exhausting memory. Larger
 /// directories need a larger limit and more memory until snapshots stream (planned for 0.7.0).
-pub const DEFAULT_BODY_LIMIT: usize = 128 * 1024 * 1024;
+pub const DEFAULT_BODY_LIMIT: usize = 64 * 1024 * 1024;
 
 /// Every other Raft route (votes, membership): small messages only.
 pub const SMALL_BODY_LIMIT: usize = 1024 * 1024;

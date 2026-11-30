@@ -11,12 +11,13 @@ All notable changes to this project are documented here. The format follows
   A snapshot, the whole event log in one request, was refused by axum's default 2 MB body limit with `413`, forever.
   Even under that limit, openraft's default 200 ms snapshot timeout (150 ms for the request) failed any real snapshot
   over a real network. Now:
-  - `/raft/snapshot` and `/raft/append` accept messages up to `http::DEFAULT_BODY_LIMIT` (128 MiB), set with
+  - `/raft/snapshot` and `/raft/append` accept messages up to `http::DEFAULT_BODY_LIMIT` (64 MiB), set with
     `http::router_with_body_limit`. Votes and membership changes accept up to `http::SMALL_BODY_LIMIT` (1 MiB),
     forwarded writes up to `forward::FORWARD_BODY_LIMIT` (4 MiB), set with `forward::router_with_body_limit`;
   - sending a snapshot may take up to `SNAPSHOT_TIMEOUT_MS` (10 minutes).
-  A member holds a snapshot about three times in memory while installing it: allow at least three times its size
-  (with 256 MiB, keep it under roughly 70 MB). Streaming snapshots are planned for 0.7.0.
+  A member holds a snapshot about three times in memory while installing it. At the default limit that stays inside
+  256 MiB, and a larger snapshot is refused (413) instead of exhausting memory. For a larger directory, raise the
+  limit and the memory together (at least three times the snapshot size). Streaming snapshots are planned for 0.7.0.
 - **The cluster secret is checked before any body is read.** Every Raft and forward route checks the
   `Authorization` header in a layer that runs first, so a caller without the secret gets `401` without the member
   buffering its body (found by Carmen and Patrick while reviewing the fix above).
