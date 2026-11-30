@@ -78,11 +78,16 @@ replays the old server's log through Raft (same change numbers and times, so his
 travel carry over), and is safe to re-run. Then add the other members (`POST /raft/members`);
 they copy the data. Run it before the server takes client writes. Compacted logs can't seed.
 
-Known limit: a snapshot is the whole event log in one message. It must fit in `http::DEFAULT_BODY_LIMIT` (64 MiB;
-`http::router_with_body_limit` sets another), and a member holds it about three times in memory while installing
-it. The default stays inside a 256 MiB memory limit: a larger snapshot is refused (413) instead of exhausting memory.
-For a larger directory, raise the limit and the memory together (at least three times the snapshot size on top of
-normal use). Streaming snapshots, without these limits, are planned for 0.7.0.
+Known limit: a snapshot is the whole event log in one message. A member accepts it up to `http::DEFAULT_BODY_LIMIT`
+(64 MiB; library users set another with `http::router_with_body_limit`; the Talaan server from 0.5.1 with
+`[cluster] max_message_mib`) and holds it about three times in memory while installing it. At the limit that is about
+230 MiB (3 × 64 MiB plus ~35 MiB at rest), plus 19 MiB for each password check running at the time, so a 256 MiB
+memory limit leaves little room: give members 512 MiB once the log nears 64 MiB.
+
+When a snapshot is larger than a member accepts, the leader logs an error naming the member, the size and
+`cluster.max_message_mib`, and that member stays behind (`talaan cluster status` shows it). Raise the limit and the
+memory on every member; re-adding the member does not help, as it needs the same snapshot. Streaming snapshots,
+without these limits, are planned for 0.7.0.
 
 ```toml
 [dependencies]

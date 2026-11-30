@@ -311,18 +311,31 @@ impl HttpClient {
         body: &B,
         option: &RPCOption,
     ) -> Result<T, Fail> {
+        let body = serde_json::to_vec(body).map_err(|e| Fail::Other(e.to_string()))?;
+        let size = body.len();
         let r = self
             .net
             .client
             .post(format!("{}/raft/{path}", self.base))
             .bearer_auth(&self.net.secret)
+            .header(header::CONTENT_TYPE, "application/json")
             .timeout(option.soft_ttl())
-            .json(body)
+            .body(body)
             .send()
             .await
             .map_err(Fail::Down)?;
         if !r.status().is_success() {
             let status = r.status();
+            if status == StatusCode::PAYLOAD_TOO_LARGE {
+                // Otherwise a silent stall: the member never catches up and nothing says why.
+                tracing::error!(
+                    member = %self.base,
+                    route = path,
+                    size_mib = size / (1024 * 1024),
+                    "a Raft message is larger than that member accepts: raise cluster.max_message_mib \
+                     (and the member's memory, about three times the message size) on every member"
+                );
+            }
             let text = r.text().await.unwrap_or_default();
             return Err(Fail::Other(format!("{status}: {text}")));
         }
