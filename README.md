@@ -35,6 +35,16 @@ leader (`PUT /raft/members/{id}`), then stop serving `/raft/*` on the old port. 
 old connections until they fail, so expect one election and a write pause of about a second
 (`tests/raft_port.rs`).
 
+## TLS between members
+
+Members' `raft_url`s may be `https://`. `talaan_raft::http::client(Some(ca_pem))` (or
+`HttpNetwork::with_ca`) trusts only the certificates in that PEM, so a private CA, not the system
+roots, vouches for a member; `client_builder` is the same without timeouts. The server terminates
+TLS on its Raft listener.
+
+Membership changes (`add_member`, `remove_member`, `set_addresses`) run one at a time on the
+leader, and a follower answers them with the leader (HTTP 409).
+
 ## From an existing server
 
 `talaan_raft::seed(&cluster, member, &old_store)` on the first member: it forms a cluster of one,
