@@ -82,7 +82,7 @@ Known limit: snapshots are held in memory (fine up to ~100k changes).
 
 ```toml
 [dependencies]
-talaan-raft = "0.4.0"
+talaan-raft = "0.5.1"
 ```
 
 License: Apache-2.0

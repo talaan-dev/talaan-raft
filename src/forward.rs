@@ -164,11 +164,18 @@ struct Srv {
 }
 
 /// The leader side: `POST /raft/forward`, to serve on the Raft listener next to `http::router`.
-/// The cluster secret is what makes the leader trust the follower's `who`.
+/// The cluster secret is what makes the leader trust the follower's `who`. Accepts writes up to
+/// [`crate::http::DEFAULT_BODY_LIMIT`] (an entry with a large `jpegPhoto` exceeds axum's 2 MB).
 pub fn router(dir: Arc<Directory>, secret: String) -> Router {
+    router_with_body_limit(dir, secret, crate::http::DEFAULT_BODY_LIMIT)
+}
+
+/// [`router`] with another largest accepted write, in bytes.
+pub fn router_with_body_limit(dir: Arc<Directory>, secret: String, limit: usize) -> Router {
     Router::new()
         .route("/raft/forward", post(handle))
         .with_state(Arc::new(Srv { dir, secret }))
+        .layer(axum::extract::DefaultBodyLimit::max(limit))
 }
 
 async fn handle(State(s): State<Arc<Srv>>, h: HeaderMap, body: Bytes) -> Response {

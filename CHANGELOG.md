@@ -4,6 +4,24 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.1] - Unreleased
+
+### Security
+- **A member that joined late, or fell behind by more than the kept log, could never catch up** (found by Patrick).
+  A snapshot, the whole event log in one request, was refused by axum's default 2 MB body limit with `413`, forever.
+  Even under the limit, openraft's default 200 ms snapshot timeout (150 ms for the request) failed any real snapshot
+  over a real network. Now:
+  - the Raft and forwarding routes accept messages up to `http::DEFAULT_BODY_LIMIT` (512 MiB). The callers must
+    know the cluster secret. `http::router_with_body_limit` and `forward::router_with_body_limit` set another
+    limit;
+  - sending a snapshot may take up to `SNAPSHOT_TIMEOUT_MS` (10 minutes).
+  Chunked snapshots, for directories whose log exceeds the limit, are planned for 0.7.0.
+- **The cluster-secret check no longer reveals the secret's length through timing** (found by Patrick). The work
+  depends only on what the caller sent.
+
+### Changed
+- README: `talaan-raft = "0.5.1"`.
+
 ## [0.5.0] - 2026-11-30
 
 ### Added
