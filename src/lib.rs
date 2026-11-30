@@ -256,6 +256,51 @@ fn member_err(
     }
 }
 
+/// Membership changes run one at a time on this member, so a `remove` can never land between a
+/// `set_addresses` check and its change (openraft's SetNodes would re-add the removed id).
+static MEMBERSHIP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Changes run on the leader; anywhere else, the answer names it (409 over HTTP).
+fn ensure_leader(raft: &TalaanRaft) -> Result<Status, MemberError> {
+    let st = status(raft);
+    match st.leader {
+        Some(l) if l == st.id => Ok(st),
+        Some(l) => Err(MemberError::NotLeader(st.members.get(&l).cloned())),
+        None => Err(MemberError::NotLeader(None)),
+    }
+}
+
+/// `scheme://host[:port][/path]` with one of `schemes` and a host.
+fn url_ok(u: &str, schemes: &[&str]) -> bool {
+    schemes.iter().any(|s| {
+        u.strip_prefix(s)
+            .and_then(|r| r.strip_prefix("://"))
+            .is_some_and(|rest| {
+                let host = rest.split('/').next().unwrap_or("");
+                !host.is_empty() && !host.contains(char::is_whitespace)
+            })
+    })
+}
+
+fn check_member(m: &Member) -> Result<(), MemberError> {
+    let bad = |what: &str, u: &str| {
+        Err(MemberError::Refused(format!(
+            "{what} {u:?} is not a valid URL"
+        )))
+    };
+    // local:// is the in-process test network (`local::LocalNetwork`).
+    if !url_ok(&m.raft_url, &["http", "https", "local"]) {
+        return bad("raft_url", &m.raft_url);
+    }
+    if !url_ok(&m.ldap_url, &["ldap", "ldaps"]) {
+        return bad("ldap_url", &m.ldap_url);
+    }
+    if !m.api_url.is_empty() && !url_ok(&m.api_url, &["http", "https"]) {
+        return bad("api_url", &m.api_url);
+    }
+    Ok(())
+}
+
 /// Add a member: it first copies the directory as a learner (this waits until it has caught
 /// up), then, when `voter`, it becomes a voter. A non-voter is a read replica that never votes.
 /// Run on the leader.
@@ -265,7 +310,9 @@ pub async fn add_member(
     member: Member,
     voter: bool,
 ) -> Result<Status, MemberError> {
-    let now = status(raft);
+    check_member(&member)?;
+    let _one = MEMBERSHIP.lock().await;
+    let now = ensure_leader(raft)?;
     if now.members.get(&id).is_some_and(|m| *m != member) {
         return Err(MemberError::Refused(format!(
             "member {id} already exists with other addresses; remove it first"
@@ -292,22 +339,41 @@ pub async fn set_addresses(
     id: u64,
     member: Member,
 ) -> Result<Status, MemberError> {
-    if !status(raft).members.contains_key(&id) {
+    check_member(&member)?;
+    let _one = MEMBERSHIP.lock().await;
+    let now = ensure_leader(raft)?;
+    if !now.members.contains_key(&id) {
         return Err(MemberError::Refused(format!("no member {id}")));
     }
+    let was_voter = now.voters.contains(&id);
     raft.change_membership(
         openraft::ChangeMembers::SetNodes(std::collections::BTreeMap::from([(id, member)])),
         false,
     )
     .await
     .map_err(member_err)?;
-    Ok(status(raft))
+    let after = status(raft);
+    // Guard: a voter that comes back as a mere learner was removed meanwhile (by another leader);
+    // SetNodes re-added it. Undo that: a removed id must never return.
+    if was_voter && !after.voters.contains(&id) {
+        let _ = raft
+            .change_membership(
+                openraft::ChangeMembers::RemoveNodes(std::collections::BTreeSet::from([id])),
+                false,
+            )
+            .await;
+        return Err(MemberError::Refused(format!(
+            "member {id} was removed while its addresses were changed; not re-adding it"
+        )));
+    }
+    Ok(after)
 }
 
 /// Remove a member (voter or not). Its data stays on disk; never re-add it under the same id
 /// with empty data. Run on the leader.
 pub async fn remove_member(raft: &TalaanRaft, id: u64) -> Result<Status, MemberError> {
-    let now = status(raft);
+    let _one = MEMBERSHIP.lock().await;
+    let now = ensure_leader(raft)?;
     let ids = std::collections::BTreeSet::from([id]);
     let change = if now.voters.contains(&id) {
         if now.voters.len() == 1 {

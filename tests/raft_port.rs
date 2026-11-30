@@ -167,6 +167,31 @@ async fn raft_moves_to_its_own_port() {
     }
     assert_eq!(st.voters, vec![1, 2, 3], "still three voters");
 
+    // On a follower, a move is answered with the leader (409), before anything else.
+    let f = (0..3).find(|i| *i != l).unwrap();
+    let r = http
+        .put(format!("{}/raft/members/1", nodes[f].raft_url))
+        .bearer_auth(SECRET)
+        .json(&member(&nodes[0], &nodes[0].raft_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409, "a follower names the leader");
+    let e: talaan_raft::MemberError = r.json().await.unwrap();
+    match e {
+        talaan_raft::MemberError::NotLeader(Some(m)) => assert_eq!(m.raft_url, nodes[l].raft_url),
+        other => panic!("expected NotLeader with the leader, got {other:?}"),
+    }
+    // A raft_url that is not a URL is refused.
+    let r = http
+        .put(format!("{}/raft/members/1", nodes[l].raft_url))
+        .bearer_auth(SECRET)
+        .json(&member(&nodes[0], "not a url"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 422);
+
     // An unknown member can't be "moved"; a wrong secret is refused.
     let r = http
         .put(format!("{}/raft/members/9", nodes[l].raft_url))
@@ -221,4 +246,15 @@ async fn raft_moves_to_its_own_port() {
             .then_some(())
     })
     .await;
+}
+
+#[test]
+fn client_trusts_only_the_given_ca() {
+    let pem = include_bytes!("fixtures/test-ca.pem");
+    assert!(talaan_raft::http::client(Some(pem)).is_ok());
+    assert!(talaan_raft::http::client(None).is_ok());
+    assert!(talaan_raft::http::client_builder(Some(pem)).is_ok());
+    let e = talaan_raft::http::client(Some(b"not a pem")).unwrap_err();
+    assert!(e.contains("raft CA"), "{e}");
+    assert!(talaan_raft::http::HttpNetwork::with_ca("s".into(), Some(b"")).is_err());
 }

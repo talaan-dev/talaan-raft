@@ -199,12 +199,42 @@ pub struct HttpNetwork {
     secret: String,
 }
 
+/// The HTTP client members use to reach each other (and that the server's founder check and
+/// `talaan cluster` should use too). With `ca_pem`, it trusts only the certificates in that PEM
+/// (one or a bundle), for `https://` raft URLs signed by a private CA; without, the default roots.
+pub fn client(ca_pem: Option<&[u8]>) -> Result<reqwest::Client, String> {
+    client_builder(ca_pem)?
+        .build()
+        .map_err(|e| format!("raft HTTP client: {e}"))
+}
+
+/// The CA part of [`client`], for callers that set their own timeouts. rustls only; with
+/// `ca_pem`, the built-in and system roots are dropped (`tls_certs_only`), so only that CA can
+/// vouch for a member.
+pub fn client_builder(ca_pem: Option<&[u8]>) -> Result<reqwest::ClientBuilder, String> {
+    let mut b = reqwest::Client::builder();
+    if let Some(pem) = ca_pem {
+        let certs =
+            reqwest::Certificate::from_pem_bundle(pem).map_err(|e| format!("raft CA: {e}"))?;
+        if certs.is_empty() {
+            return Err("raft CA: no certificate in the PEM".into());
+        }
+        b = b.tls_certs_only(certs);
+    }
+    Ok(b)
+}
+
 impl HttpNetwork {
     pub fn new(secret: String) -> Self {
-        Self {
-            client: reqwest::Client::new(),
+        Self::with_ca(secret, None).expect("a client without a CA always builds")
+    }
+
+    /// Like `new`, verifying members' `https://` raft URLs against `ca_pem` only.
+    pub fn with_ca(secret: String, ca_pem: Option<&[u8]>) -> Result<Self, String> {
+        Ok(Self {
+            client: client(ca_pem)?,
             secret,
-        }
+        })
     }
 }
 

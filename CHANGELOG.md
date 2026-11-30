@@ -7,9 +7,18 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased] (0.5.0)
 
 ### Added
+- `http::client(ca_pem)`, `http::client_builder(ca_pem)` and `HttpNetwork::with_ca(secret, ca_pem)`: `https://`
+  raft URLs verified against a given CA only (rustls; built-in and system roots dropped).
 - `set_addresses()` and `PUT /raft/members/{id}`: new addresses for an existing member, so a
   running cluster can move Raft to its own port (serve both, move every member, close the old one;
   one election). README: "Raft on its own port".
+
+### Fixed
+- Membership changes run one at a time on the leader: a `remove` could land between `set_addresses`' check and its
+  change, and openraft's SetNodes would re-add the removed id as a learner. A voter that comes back as a learner
+  is removed again and the move refused.
+- A follower answers membership changes with the leader (409) before anything else, not "no member" (422).
+- Member URLs are checked (`raft_url` http/https, `ldap_url` ldap/ldaps, `api_url` http/https).
 
 ## [0.4.1] - 2026-11-30
 
