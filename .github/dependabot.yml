@@ -3,12 +3,17 @@ updates:
   - package-ecosystem: cargo
     directory: /
     schedule: { interval: weekly }
+    # talaan-* siblings move together in coordinated releases, by hand.
+    ignore:
+      - dependency-name: "talaan-*"
     groups:
       cargo:
         patterns: ["*"]
+        update-types: ["minor", "patch"]   # majors come as their own PRs
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: weekly }
     groups:
       actions:
         patterns: ["*"]
+        update-types: ["minor", "patch"]
