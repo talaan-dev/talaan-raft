@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- A member's Raft state now records its member id, and starting it under another id is refused
+  ("this Raft state belongs to member 1, not 7"), e.g. after an `ordinal_ids` mapping is removed or
+  a volume is attached to the wrong pod: it could otherwise vote twice. State from 0.4.0 has no
+  record and is taken as the member's own at the first start.
+
 ## [0.4.0] - 2026-11-30
 
 ### Added

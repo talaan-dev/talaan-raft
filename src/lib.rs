@@ -118,7 +118,8 @@ impl Cluster {
         let every = self.shared.snapshot_every.get().copied().unwrap_or(10_000);
         let _ = self.shared.dir.set(Arc::downgrade(&dir));
         let path = data_dir.join("raft.redb");
-        let (log, sm) = tokio::task::spawn_blocking(move || store::open(&path, dir))
+        let id = self.shared.id;
+        let (log, sm) = tokio::task::spawn_blocking(move || store::open(&path, dir, id))
             .await
             .map_err(|e| e.to_string())??;
         let config = openraft::Config {

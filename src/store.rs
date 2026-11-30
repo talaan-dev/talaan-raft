@@ -234,8 +234,26 @@ fn head(dir: &Directory) -> io::Result<u64> {
     dir.store().head().map_err(ioe)
 }
 
-pub(crate) fn open(path: &Path, dir: Arc<Directory>) -> Result<(LogStore, StateMachine), String> {
+pub(crate) fn open(
+    path: &Path,
+    dir: Arc<Directory>,
+    id: u64,
+) -> Result<(LogStore, StateMachine), String> {
     let db = Arc::new(Database::create(path).map_err(|e| e.to_string())?);
+    // This Raft state belongs to one member id. Starting it under another (a changed
+    // ordinal_ids mapping, a volume attached to the wrong pod) could make it vote twice.
+    // State from before 0.4.1 has no record yet and is taken as this member's.
+    match get_meta::<u64>(&db, "member_id").map_err(|e| e.to_string())? {
+        Some(was) if was != id => {
+            return Err(format!(
+                "{}: this Raft state belongs to member {was}, not {id}. Check cluster.id / \
+                 ordinal_ids, or give a replacement an empty volume and a new id",
+                path.display()
+            ));
+        }
+        Some(_) => {}
+        None => put_meta(&db, "member_id", &id).map_err(|e| e.to_string())?,
+    }
     let sm = StateMachine {
         db: db.clone(),
         dir,
