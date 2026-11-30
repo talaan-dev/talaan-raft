@@ -78,7 +78,10 @@ replays the old server's log through Raft (same change numbers and times, so his
 travel carry over), and is safe to re-run. Then add the other members (`POST /raft/members`);
 they copy the data. Run it before the server takes client writes. Compacted logs can't seed.
 
-Known limit: snapshots are held in memory (fine up to ~100k changes).
+Known limit: a snapshot is the whole event log in one message. It must fit in `http::DEFAULT_BODY_LIMIT` (128 MiB;
+`http::router_with_body_limit` sets another), and a member holds it about three times in memory while installing
+it. So give members at least three times the snapshot size on top of normal use; with a 256 MiB memory limit, keep
+it under roughly 70 MB. Streaming snapshots, without these limits, are planned for 0.7.0.
 
 ```toml
 [dependencies]

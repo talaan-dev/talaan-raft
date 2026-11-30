@@ -9,13 +9,17 @@ All notable changes to this project are documented here. The format follows
 ### Security
 - **A member that joined late, or fell behind by more than the kept log, could never catch up** (found by Patrick).
   A snapshot, the whole event log in one request, was refused by axum's default 2 MB body limit with `413`, forever.
-  Even under the limit, openraft's default 200 ms snapshot timeout (150 ms for the request) failed any real snapshot
+  Even under that limit, openraft's default 200 ms snapshot timeout (150 ms for the request) failed any real snapshot
   over a real network. Now:
-  - the Raft and forwarding routes accept messages up to `http::DEFAULT_BODY_LIMIT` (512 MiB). The callers must
-    know the cluster secret. `http::router_with_body_limit` and `forward::router_with_body_limit` set another
-    limit;
+  - `/raft/snapshot` and `/raft/append` accept messages up to `http::DEFAULT_BODY_LIMIT` (128 MiB), set with
+    `http::router_with_body_limit`. Votes and membership changes accept up to `http::SMALL_BODY_LIMIT` (1 MiB),
+    forwarded writes up to `forward::FORWARD_BODY_LIMIT` (4 MiB), set with `forward::router_with_body_limit`;
   - sending a snapshot may take up to `SNAPSHOT_TIMEOUT_MS` (10 minutes).
-  Chunked snapshots, for directories whose log exceeds the limit, are planned for 0.7.0.
+  A member holds a snapshot about three times in memory while installing it: allow at least three times its size
+  (with 256 MiB, keep it under roughly 70 MB). Streaming snapshots are planned for 0.7.0.
+- **The cluster secret is checked before any body is read.** Every Raft and forward route checks the
+  `Authorization` header in a layer that runs first, so a caller without the secret gets `401` without the member
+  buffering its body (found by Carmen and Patrick while reviewing the fix above).
 - **The cluster-secret check no longer reveals the secret's length through timing** (found by Patrick). The work
   depends only on what the caller sent.
 

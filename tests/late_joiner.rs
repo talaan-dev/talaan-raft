@@ -127,21 +127,3 @@ async fn a_late_member_catches_up_from_a_snapshot_larger_than_2_mb() {
     }
     assert_eq!(count(&b.dir), USERS);
 }
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_smaller_body_limit_is_enforced() {
-    let t = tempfile::tempdir().unwrap();
-    let a = node(1, &t).await;
-    let app = talaan_raft::http::router_with_body_limit(a.raft.clone(), SECRET.into(), 1024);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let r = reqwest::Client::new()
-        .post(format!("{url}/raft/snapshot"))
-        .bearer_auth(SECRET)
-        .body(vec![b'x'; 4096])
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
-}

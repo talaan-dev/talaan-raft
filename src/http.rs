@@ -6,7 +6,7 @@ use crate::{Member, TalaanRaft, TypeConfig};
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::post,
@@ -36,32 +36,56 @@ struct Srv {
     secret: String,
 }
 
-/// The largest Raft message a member accepts by default: a snapshot is the whole event log in one
-/// body. axum's own default (2 MB) refused the snapshot of any real directory, so a member that
-/// joined late or fell behind could never catch up. Callers must know the cluster secret.
-pub const DEFAULT_BODY_LIMIT: usize = 512 * 1024 * 1024;
+/// The largest snapshot or AppendEntries batch a member accepts by default. A snapshot is the
+/// whole event log in one body; axum's own default (2 MB) refused the snapshot of any real
+/// directory, so a member that joined late or fell behind could never catch up. A snapshot is
+/// held about three times in memory while it is installed, so this fits a 256 MiB pod; larger
+/// directories need a larger limit and more memory until snapshots stream (planned for 0.7.0).
+pub const DEFAULT_BODY_LIMIT: usize = 128 * 1024 * 1024;
 
-/// Routes to merge into the server's HTTP listener, accepting messages up to
-/// [`DEFAULT_BODY_LIMIT`].
+/// Every other Raft route (votes, membership): small messages only.
+pub const SMALL_BODY_LIMIT: usize = 1024 * 1024;
+
+/// Routes to merge into the server's HTTP listener. Snapshots and AppendEntries batches up to
+/// [`DEFAULT_BODY_LIMIT`]; the rest up to [`SMALL_BODY_LIMIT`]. The cluster secret is checked
+/// from the headers before any body is read.
 pub fn router(raft: TalaanRaft, secret: String) -> Router {
     router_with_body_limit(raft, secret, DEFAULT_BODY_LIMIT)
 }
 
-/// [`router`] with another largest accepted message, in bytes.
+/// [`router`] with another limit, in bytes, for snapshots and AppendEntries batches.
 pub fn router_with_body_limit(raft: TalaanRaft, secret: String, limit: usize) -> Router {
+    let big = || DefaultBodyLimit::max(limit);
     Router::new()
-        .route("/raft/append", post(append))
+        .route("/raft/append", post(append).layer(big()))
         .route("/raft/vote", post(vote))
         .route("/raft/prevote", post(pre_vote))
-        .route("/raft/snapshot", post(snapshot))
+        .route("/raft/snapshot", post(snapshot).layer(big()))
         .route("/raft/status", axum::routing::get(status))
         .route("/raft/members", post(add_member))
         .route(
             "/raft/members/{id}",
             axum::routing::delete(remove_member).put(set_addresses),
         )
+        .route_layer(axum::middleware::from_fn_with_state(
+            Arc::new(secret.clone()),
+            require_bearer,
+        ))
         .with_state(Arc::new(Srv { raft, secret }))
-        .layer(axum::extract::DefaultBodyLimit::max(limit))
+        .layer(DefaultBodyLimit::max(SMALL_BODY_LIMIT))
+}
+
+/// Refuses a request without the cluster secret from its headers alone, before any extractor
+/// reads (and buffers) the body: an unauthenticated caller can't make a member hold a large body.
+pub(crate) async fn require_bearer(
+    State(secret): State<Arc<String>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if !bearer_ok(&secret, req.headers()) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    next.run(req).await
 }
 
 fn authorized(s: &Srv, h: &HeaderMap) -> bool {
