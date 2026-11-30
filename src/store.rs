@@ -234,6 +234,26 @@ fn head(dir: &Directory) -> io::Result<u64> {
     dir.store().head().map_err(ioe)
 }
 
+/// Whether the Raft state at `path` has never taken part in a cluster: no file, or no vote and
+/// no log entry (a file that was only created, e.g. by a start that then failed, is still new).
+pub(crate) fn is_new(path: &Path) -> Result<bool, String> {
+    if !path.exists() {
+        return Ok(true);
+    }
+    let db = Database::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let vote: Option<serde_json::Value> = get_meta(&db, "vote").map_err(|e| e.to_string())?;
+    if vote.is_some() {
+        return Ok(false);
+    }
+    let tx = db.begin_read().map_err(|e| e.to_string())?;
+    let empty = match tx.open_table(LOG) {
+        Ok(t) => t.first().map_err(|e| e.to_string())?.is_none(),
+        Err(redb::TableError::TableDoesNotExist(_)) => true,
+        Err(e) => return Err(e.to_string()),
+    };
+    Ok(empty)
+}
+
 pub(crate) fn open(
     path: &Path,
     dir: Arc<Directory>,

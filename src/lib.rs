@@ -79,6 +79,13 @@ pub struct Cluster {
 }
 
 impl Cluster {
+    /// Whether this member's Raft state (in `data_dir`) has never been part of a cluster: no
+    /// vote and no log entry yet. Better than "raft.redb exists" for lost-data checks, since a
+    /// start that fails after opening the store leaves the file behind. Call it before `start`.
+    pub fn is_new(data_dir: &Path) -> Result<bool, String> {
+        store::is_new(&data_dir.join("raft.redb"))
+    }
+
     /// `id` must be unique and never reused for a member that starts from empty data.
     pub fn new(id: u64) -> Self {
         Self {
