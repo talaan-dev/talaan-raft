@@ -75,6 +75,9 @@ struct Shared {
 
 /// One member of a cluster. Create it, give [`Cluster::consensus`] to the `Directory`, then
 /// [`Cluster::start`] it with that `Directory`.
+/// How long sending one snapshot to a member may take (it carries the whole event log).
+pub const SNAPSHOT_TIMEOUT_MS: u64 = 10 * 60 * 1000;
+
 #[derive(Clone)]
 pub struct Cluster {
     shared: Arc<Shared>,
@@ -139,6 +142,9 @@ impl Cluster {
             // A member that restarts or is cut off must not depose a healthy leader.
             enable_pre_vote: Some(true),
             snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(every),
+            // A snapshot is the whole event log in one HTTP request; openraft's default (200 ms)
+            // gives the request 150 ms, so any real snapshot over a real network timed out.
+            install_snapshot_timeout: SNAPSHOT_TIMEOUT_MS,
             max_in_snapshot_log_to_keep: every / 10,
             ..Default::default()
         }

@@ -4,6 +4,31 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [0.5.1] - Unreleased
+
+### Security
+- **A member that joined late, or fell behind by more than the kept log, could never catch up** (found by Patrick).
+  A snapshot, the whole event log in one request, was refused by axum's default 2 MB body limit with `413`, forever.
+  Even under that limit, openraft's default 200 ms snapshot timeout (150 ms for the request) failed any real snapshot
+  over a real network. Now:
+  - `/raft/snapshot` and `/raft/append` accept messages up to `http::DEFAULT_BODY_LIMIT` (64 MiB), set with
+    `http::router_with_body_limit`. Votes and membership changes accept up to `http::SMALL_BODY_LIMIT` (1 MiB),
+    forwarded writes up to `forward::FORWARD_BODY_LIMIT` (4 MiB), set with `forward::router_with_body_limit`;
+  - sending a snapshot may take up to `SNAPSHOT_TIMEOUT_MS` (10 minutes).
+  A member holds a snapshot about three times in memory while installing it: about 230 MiB at the 64 MiB limit, plus
+  19 MiB per concurrent password check, so give members 512 MiB once the log nears 64 MiB. A larger snapshot is
+  refused (413) instead of exhausting memory, and the leader logs an error naming the member, the size and
+  `cluster.max_message_mib` (the Talaan server's setting from 0.5.1); that member stays behind until the limit and
+  the memory are raised on every member. Streaming snapshots are planned for 0.7.0.
+- **The cluster secret is checked before any body is read.** Every Raft and forward route checks the
+  `Authorization` header in a layer that runs first, so a caller without the secret gets `401` without the member
+  buffering its body (found by Carmen and Patrick while reviewing the fix above).
+- **The cluster-secret check no longer reveals the secret's length through timing** (found by Patrick). The work
+  depends only on what the caller sent.
+
+### Changed
+- README: `talaan-raft = "0.5.1"`.
+
 ## [0.5.0] - 2026-11-30
 
 ### Added

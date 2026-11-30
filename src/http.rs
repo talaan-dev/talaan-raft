@@ -6,7 +6,7 @@ use crate::{Member, TalaanRaft, TypeConfig};
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::post,
@@ -36,20 +36,57 @@ struct Srv {
     secret: String,
 }
 
-/// Routes to merge into the server's HTTP listener.
+/// The largest snapshot or AppendEntries batch a member accepts by default. A snapshot is the
+/// whole event log in one body; axum's own default (2 MB) refused the snapshot of any real
+/// directory, so a member that joined late or fell behind could never catch up. A snapshot is
+/// held about three times in memory while it is installed: at this limit that stays inside a
+/// 256 MiB pod, and a larger snapshot is refused (413) rather than exhausting memory. Larger
+/// directories need a larger limit and more memory until snapshots stream (planned for 0.7.0).
+pub const DEFAULT_BODY_LIMIT: usize = 64 * 1024 * 1024;
+
+/// Every other Raft route (votes, membership): small messages only.
+pub const SMALL_BODY_LIMIT: usize = 1024 * 1024;
+
+/// Routes to merge into the server's HTTP listener. Snapshots and AppendEntries batches up to
+/// [`DEFAULT_BODY_LIMIT`]; the rest up to [`SMALL_BODY_LIMIT`]. The cluster secret is checked
+/// from the headers before any body is read.
 pub fn router(raft: TalaanRaft, secret: String) -> Router {
+    router_with_body_limit(raft, secret, DEFAULT_BODY_LIMIT)
+}
+
+/// [`router`] with another limit, in bytes, for snapshots and AppendEntries batches.
+pub fn router_with_body_limit(raft: TalaanRaft, secret: String, limit: usize) -> Router {
+    let big = || DefaultBodyLimit::max(limit);
     Router::new()
-        .route("/raft/append", post(append))
+        .route("/raft/append", post(append).layer(big()))
         .route("/raft/vote", post(vote))
         .route("/raft/prevote", post(pre_vote))
-        .route("/raft/snapshot", post(snapshot))
+        .route("/raft/snapshot", post(snapshot).layer(big()))
         .route("/raft/status", axum::routing::get(status))
         .route("/raft/members", post(add_member))
         .route(
             "/raft/members/{id}",
             axum::routing::delete(remove_member).put(set_addresses),
         )
+        .route_layer(axum::middleware::from_fn_with_state(
+            Arc::new(secret.clone()),
+            require_bearer,
+        ))
         .with_state(Arc::new(Srv { raft, secret }))
+        .layer(DefaultBodyLimit::max(SMALL_BODY_LIMIT))
+}
+
+/// Refuses a request without the cluster secret from its headers alone, before any extractor
+/// reads (and buffers) the body: an unauthenticated caller can't make a member hold a large body.
+pub(crate) async fn require_bearer(
+    State(secret): State<Arc<String>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if !bearer_ok(&secret, req.headers()) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    next.run(req).await
 }
 
 fn authorized(s: &Srv, h: &HeaderMap) -> bool {
@@ -63,14 +100,17 @@ pub(crate) fn bearer_ok(secret: &str, h: &HeaderMap) -> bool {
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or("");
-    // Constant time, so the secret can't be guessed byte by byte from response timing.
-    !secret.is_empty()
-        && given.len() == secret.len()
-        && given
-            .bytes()
-            .zip(secret.bytes())
-            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-            == 0
+    // Constant time: the work depends only on what the caller sent, so response timing reveals
+    // neither the secret's bytes nor its length.
+    if secret.is_empty() {
+        return false;
+    }
+    let s = secret.as_bytes();
+    let diff = given
+        .bytes()
+        .enumerate()
+        .fold(0u8, |acc, (i, b)| acc | (b ^ s[i % s.len()]));
+    diff == 0 && given.len() == s.len()
 }
 
 /// Check the secret before looking at the body.
@@ -271,18 +311,31 @@ impl HttpClient {
         body: &B,
         option: &RPCOption,
     ) -> Result<T, Fail> {
+        let body = serde_json::to_vec(body).map_err(|e| Fail::Other(e.to_string()))?;
+        let size = body.len();
         let r = self
             .net
             .client
             .post(format!("{}/raft/{path}", self.base))
             .bearer_auth(&self.net.secret)
+            .header(header::CONTENT_TYPE, "application/json")
             .timeout(option.soft_ttl())
-            .json(body)
+            .body(body)
             .send()
             .await
             .map_err(Fail::Down)?;
         if !r.status().is_success() {
             let status = r.status();
+            if status == StatusCode::PAYLOAD_TOO_LARGE {
+                // Otherwise a silent stall: the member never catches up and nothing says why.
+                tracing::error!(
+                    member = %self.base,
+                    route = path,
+                    size_mib = size / (1024 * 1024),
+                    "a Raft message is larger than that member accepts: raise cluster.max_message_mib \
+                     (and the member's memory, about three times the message size) on every member"
+                );
+            }
             let text = r.text().await.unwrap_or_default();
             return Err(Fail::Other(format!("{status}: {text}")));
         }
@@ -345,5 +398,37 @@ impl RaftNetworkV2<TypeConfig> for HttpClient {
                 Fail::Down(e) => StreamingError::Unreachable(Unreachable::new(&e)),
                 Fail::Other(m) => StreamingError::Network(NetworkError::from_string(m)),
             })
+    }
+}
+
+#[cfg(test)]
+mod secret_tests {
+    use super::*;
+
+    fn with(v: &str) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(header::AUTHORIZATION, v.parse().unwrap());
+        h
+    }
+
+    #[test]
+    fn bearer_secret_is_checked_exactly() {
+        let s = "s3cret-cluster-secret";
+        assert!(bearer_ok(s, &with("Bearer s3cret-cluster-secret")));
+        for bad in [
+            "Bearer s3cret-cluster-secreT",
+            "Bearer s3cret-cluster-secre",
+            "Bearer s3cret-cluster-secretX",
+            "Bearer s3cret-cluster-secrets3cret-cluster-secret",
+            "Bearer ",
+            "s3cret-cluster-secret",
+        ] {
+            assert!(!bearer_ok(s, &with(bad)), "{bad}");
+        }
+        assert!(!bearer_ok(s, &HeaderMap::new()));
+        assert!(
+            !bearer_ok("", &with("Bearer ")),
+            "an empty secret never matches"
+        );
     }
 }
