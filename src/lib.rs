@@ -283,6 +283,27 @@ pub async fn add_member(
     Ok(status(raft))
 }
 
+/// Give an existing member new addresses, e.g. Raft moving to its own port. Only for the SAME
+/// member (same data, same id) reachable at a new address: pointing an id at another machine
+/// can elect two leaders. Serve Raft on the old and the new address until every member has
+/// been moved. Run on the leader.
+pub async fn set_addresses(
+    raft: &TalaanRaft,
+    id: u64,
+    member: Member,
+) -> Result<Status, MemberError> {
+    if !status(raft).members.contains_key(&id) {
+        return Err(MemberError::Refused(format!("no member {id}")));
+    }
+    raft.change_membership(
+        openraft::ChangeMembers::SetNodes(std::collections::BTreeMap::from([(id, member)])),
+        false,
+    )
+    .await
+    .map_err(member_err)?;
+    Ok(status(raft))
+}
+
 /// Remove a member (voter or not). Its data stays on disk; never re-add it under the same id
 /// with empty data. Run on the leader.
 pub async fn remove_member(raft: &TalaanRaft, id: u64) -> Result<Status, MemberError> {

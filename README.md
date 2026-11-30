@@ -19,9 +19,21 @@ leader. See [DESIGN.md](DESIGN.md).
 | `GET /raft/status` | id, state, leader, term, voters, members |
 | `POST /raft/members` `{"id", "member": {raft_url, ldap_url, api_url}, "voter": true}` | add a member (it copies the directory first, then votes; `voter: false` makes a read replica) |
 | `DELETE /raft/members/{id}` | remove a member (the last voter can't be removed) |
+| `PUT /raft/members/{id}` `{raft_url, ldap_url, api_url}` | new addresses for the SAME member (e.g. Raft moving to its own port); never point an id at another machine |
 
 Membership changes run on the leader; any other member answers 409 with the leader to retry at.
 Never re-add a removed id with empty data: give it a new id.
+
+## Raft on its own port
+
+`http::router` is a plain axum `Router`: serve it on the HTTP port next to the API (0.4) or on a
+listener of its own (0.5: plain HTTP on an internal port, reachable only from the other members,
+so the public HTTP port can serve HTTPS). Each member's `raft_url` says where its Raft is.
+
+Moving a running cluster: serve Raft on both ports, rewrite every member's `raft_url` through the
+leader (`PUT /raft/members/{id}`), then stop serving `/raft/*` on the old port. The leader keeps its
+old connections until they fail, so expect one election and a write pause of about a second
+(`tests/raft_port.rs`).
 
 ## From an existing server
 
@@ -30,8 +42,7 @@ replays the old server's log through Raft (same change numbers and times, so his
 travel carry over), and is safe to re-run. Then add the other members (`POST /raft/members`);
 they copy the data. Run it before the server takes client writes. Compacted logs can't seed.
 
-Known limits: snapshots are held in memory (fine up to ~100k changes). Members talk Raft on the HTTP port, so a
-cluster cannot serve HTTPS itself yet; 0.5.0 moves Raft to its own internal port.
+Known limit: snapshots are held in memory (fine up to ~100k changes).
 
 ```toml
 [dependencies]

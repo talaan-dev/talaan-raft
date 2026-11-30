@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased] (0.5.0)
+
+### Added
+- `set_addresses()` and `PUT /raft/members/{id}`: new addresses for an existing member, so a
+  running cluster can move Raft to its own port (serve both, move every member, close the old one;
+  one election). README: "Raft on its own port".
+
 ## [0.4.1] - 2026-11-30
 
 ### Added
