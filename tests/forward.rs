@@ -127,11 +127,21 @@ async fn cluster(tmp: &[tempfile::TempDir]) -> (Vec<Node>, usize) {
     }
     nodes[0].raft.initialize(members).await.unwrap();
     let l = until("a leader", 20, || nodes.iter().position(|n| leads(&n.raft))).await;
-    let d = nodes[l].dir.clone();
-    tokio::task::spawn_blocking(move || d.bootstrap(&[SUFFIX.to_string()]))
-        .await
-        .unwrap()
-        .unwrap();
+    // A fresh leader answers "catching up" until it has applied its first entry: retry.
+    let start = Instant::now();
+    loop {
+        let d = nodes[l].dir.clone();
+        match tokio::task::spawn_blocking(move || d.bootstrap(&[SUFFIX.to_string()]))
+            .await
+            .unwrap()
+        {
+            Ok(()) => break,
+            Err(DirError::Unavailable(_)) if start.elapsed() < Duration::from_secs(10) => {
+                tokio::time::sleep(Duration::from_millis(100)).await
+            }
+            Err(e) => panic!("bootstrap: {e:?}"),
+        }
+    }
     (nodes, l)
 }
 

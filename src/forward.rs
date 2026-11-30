@@ -114,6 +114,13 @@ impl HttpForwarder {
                         ))
                     });
                 }
+                // The leader could not read the request: it certainly did not run it.
+                Ok(r) if r.status() == StatusCode::BAD_REQUEST => {
+                    let why = r.text().await.unwrap_or_default();
+                    return Err(DirError::Unavailable(format!(
+                        "the leader rejected the forwarded request (not applied): {why}"
+                    )));
+                }
                 Ok(r) if r.status() == StatusCode::UNAUTHORIZED => {
                     return Err(DirError::Unavailable(
                         "the leader refused the cluster secret".into(),
