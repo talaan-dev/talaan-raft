@@ -2,6 +2,9 @@
 
 Automatic failover for Talaan: three or five directory servers form one Raft cluster.
 
+**Docs:** [A cluster with automatic failover](https://talaan-dev.github.io/docs/guides/replication.html#a-cluster-with-automatic-failover-raft).
+Built into the `talaan` server (`[cluster]`, or the chart's `cluster.enabled`); this crate is for embedding.
+
 Part of [Talaan](https://github.com/talaan-dev/talaan), a lightweight LDAPv3 + SCIM directory server with a full
 change history. The leader validates each write; a majority agrees on it through
 [openraft](https://github.com/databendlabs/openraft); every member applies it. If the leader dies, the others elect a
@@ -27,6 +30,12 @@ replays the old server's log through Raft (same change numbers and times, so his
 travel carry over), and is safe to re-run. Then add the other members (`POST /raft/members`);
 they copy the data. Run it before the server takes client writes. Compacted logs can't seed.
 
-Known limit: snapshots are held in memory (fine up to ~100k changes).
+Known limits: snapshots are held in memory (fine up to ~100k changes). Members talk Raft on the HTTP port, so a
+cluster cannot serve HTTPS itself yet; 0.5.0 moves Raft to its own internal port.
+
+```toml
+[dependencies]
+talaan-raft = "0.4.0"
+```
 
 License: Apache-2.0
