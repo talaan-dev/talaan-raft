@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.4.1] - 2026-11-30
 
 ### Added
 - `Cluster::is_new(data_dir)`: whether a member's Raft state never took part in a cluster (no vote, no log entry).
