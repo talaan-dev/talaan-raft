@@ -45,6 +45,31 @@ TLS on its Raft listener.
 Membership changes (`add_member`, `remove_member`, `set_addresses`) run one at a time on the
 leader, and a follower answers them with the leader (HTTP 409).
 
+## Write forwarding
+
+A write that reaches a follower is sent to the leader over the Raft port (`POST /raft/forward`,
+Bearer cluster secret), run there with `Directory::apply_forwarded`, and answered with the
+leader's result, so LDAP and SCIM clients can write through any member:
+
+```rust
+let fwd = talaan_raft::forward::HttpForwarder::new(cluster.clone(), secret.clone(), ca_pem)?;
+let dir = Directory::new(/* ... */).with_consensus(cluster.consensus()).with_forwarder(Arc::new(fwd));
+// next to http::router on the Raft listener:
+let app = talaan_raft::http::router(raft, secret.clone()).merge(talaan_raft::forward::router(dir, secret));
+```
+
+- A retry happens only when the leader certainly did not run the write (the connection was
+  refused, or a member answered "not the leader"); up to 3 tries.
+- Sent but no answer (a timeout or reset): the write may or may not have been applied, so it is
+  reported as `Unavailable("… may or may not …")` and never retried, so it can't land twice.
+- No reachable leader within about 3 s: `Unavailable("no leader reachable")`.
+- Every request uses a fresh connection, so a dead leader shows up as "refused" rather than as a
+  half-used pooled connection.
+- The leader trusts the follower's `who` because of the cluster secret (the same trust as
+  `/raft/append`): keep the Raft port on TLS and inside your network.
+- `forward` blocks: call Directory writes from a blocking thread (`spawn_blocking`), as every
+  Talaan adapter does, never from an async task.
+
 ## From an existing server
 
 `talaan_raft::seed(&cluster, member, &old_store)` on the first member: it forms a cluster of one,

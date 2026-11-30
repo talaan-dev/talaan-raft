@@ -53,17 +53,22 @@ pub fn router(raft: TalaanRaft, secret: String) -> Router {
 }
 
 fn authorized(s: &Srv, h: &HeaderMap) -> bool {
+    bearer_ok(&s.secret, h)
+}
+
+/// The request carries `Authorization: Bearer <secret>` (compared in constant time).
+pub(crate) fn bearer_ok(secret: &str, h: &HeaderMap) -> bool {
     let given = h
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or("");
     // Constant time, so the secret can't be guessed byte by byte from response timing.
-    !s.secret.is_empty()
-        && given.len() == s.secret.len()
+    !secret.is_empty()
+        && given.len() == secret.len()
         && given
             .bytes()
-            .zip(s.secret.bytes())
+            .zip(secret.bytes())
             .fold(0u8, |acc, (a, b)| acc | (a ^ b))
             == 0
 }
