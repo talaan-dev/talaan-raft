@@ -7,11 +7,19 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased] (0.5.0)
 
 ### Added
+- `forward::HttpForwarder` (talaan-core's `Forwarder`) and `forward::router` (`POST /raft/forward`): a
+  follower sends writes to the leader and returns its answer. Retries only when the leader certainly did not run
+  the write; "may or may not" otherwise; "no leader reachable" within about 3 s. Needs talaan-core 0.4.3.
+- `Cluster::runtime()`; `Cluster` is `Clone`.
 - `http::client(ca_pem)`, `http::client_builder(ca_pem)` and `HttpNetwork::with_ca(secret, ca_pem)`: `https://`
   raft URLs verified against a given CA only (rustls; built-in and system roots dropped).
 - `set_addresses()` and `PUT /raft/members/{id}`: new addresses for an existing member, so a
   running cluster can move Raft to its own port (serve both, move every member, close the old one;
   one election). README: "Raft on its own port".
+
+### Changed
+- talaan-core and talaan-store-redb come from crates.io by version (talaan-core 0.4.3), like the server, so a
+  library patch release reaches every crate without a git-tag bump.
 
 ### Fixed
 - Membership changes run one at a time on the leader: a `remove` could land between `set_addresses`' check and its

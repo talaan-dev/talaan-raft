@@ -9,6 +9,7 @@
 //! The network is openraft's `RaftNetworkFactory` port. [`local::LocalNetwork`] connects members
 //! in one process (for tests); an HTTP adapter connects real servers.
 
+pub mod forward;
 pub mod http;
 pub mod local;
 mod seed;
@@ -74,6 +75,7 @@ struct Shared {
 
 /// One member of a cluster. Create it, give [`Cluster::consensus`] to the `Directory`, then
 /// [`Cluster::start`] it with that `Directory`.
+#[derive(Clone)]
 pub struct Cluster {
     shared: Arc<Shared>,
 }
@@ -186,6 +188,12 @@ impl Cluster {
     /// Ok when this member leads and may take writes now (the same check writes go through).
     pub fn writable(&self) -> Result<(), DirError> {
         RaftConsensus(self.shared.clone()).writable()
+    }
+
+    /// The runtime this member's Raft runs on (set by `start`): for sync callers on blocking
+    /// threads, such as the write forwarder.
+    pub fn runtime(&self) -> Option<tokio::runtime::Handle> {
+        self.shared.rt.get().cloned()
     }
 
     pub fn raft(&self) -> Option<&TalaanRaft> {
