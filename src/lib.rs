@@ -78,6 +78,18 @@ struct Shared {
 /// How long sending one snapshot to a member may take (it carries the whole event log).
 pub const SNAPSHOT_TIMEOUT_MS: u64 = 10 * 60 * 1000;
 
+/// Raft timing (ms). Heartbeats every 100 ms; a follower starts an election after 500-1000 ms
+/// without one. openraft gives every append and heartbeat RPC a TTL of one heartbeat interval.
+pub const HEARTBEAT_MS: u64 = 100;
+pub const ELECTION_TIMEOUT_MIN_MS: u64 = 500;
+pub const ELECTION_TIMEOUT_MAX_MS: u64 = 1000;
+/// How long an append that carries entries may wait for a follower's answer (a heartbeat keeps
+/// openraft's TTL). Longer than one heartbeat, so a follower busy writing to disk isn't counted
+/// as failed; shorter than the election minimum, so a stuck append never outlasts an election.
+pub const APPEND_TIMEOUT_MS: u64 = 400;
+const _: () =
+    assert!(APPEND_TIMEOUT_MS > HEARTBEAT_MS && APPEND_TIMEOUT_MS < ELECTION_TIMEOUT_MIN_MS);
+
 #[derive(Clone)]
 pub struct Cluster {
     shared: Arc<Shared>,
@@ -136,9 +148,9 @@ impl Cluster {
             .map_err(|e| e.to_string())??;
         let config = openraft::Config {
             cluster_name: "talaan".into(),
-            heartbeat_interval: 100,
-            election_timeout_min: 500,
-            election_timeout_max: 1000,
+            heartbeat_interval: HEARTBEAT_MS,
+            election_timeout_min: ELECTION_TIMEOUT_MIN_MS,
+            election_timeout_max: ELECTION_TIMEOUT_MAX_MS,
             // A member that restarts or is cut off must not depose a healthy leader.
             enable_pre_vote: Some(true),
             snapshot_policy: openraft::SnapshotPolicy::LogsSinceLast(every),
