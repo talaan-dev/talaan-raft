@@ -353,6 +353,16 @@ fn append_ttl(has_entries: bool, soft: std::time::Duration) -> std::time::Durati
     }
 }
 
+/// Like [`rpc_err`], but a slow answer is not a dead member: openraft backs off replication at once
+/// on `Unreachable` (weight 100, threshold 20) and only after repeated failures on `Network`
+/// (weight 2). A follower that's busy for a moment must not lose its replication stream.
+fn append_err(f: Fail) -> RPCError<TypeConfig> {
+    match f {
+        Fail::Down(e) if e.is_timeout() => RPCError::Network(NetworkError::new(&e)),
+        f => rpc_err(f),
+    }
+}
+
 fn rpc_err(f: Fail) -> RPCError<TypeConfig> {
     match f {
         Fail::Down(e) => RPCError::Unreachable(Unreachable::new(&e)),
@@ -375,7 +385,7 @@ impl RaftNetworkV2<TypeConfig> for HttpClient {
                 append_ttl(!rpc.entries.is_empty(), option.soft_ttl()),
             )
             .await
-            .map_err(rpc_err)?;
+            .map_err(append_err)?;
         Ok(r.map_err(Into::into))
     }
 
@@ -468,5 +478,47 @@ mod append_ttl_tests {
         // Never shorter than what openraft asked for.
         let long = Duration::from_secs(2);
         assert_eq!(append_ttl(true, long), long);
+    }
+}
+
+#[cfg(test)]
+mod append_err_tests {
+    use super::*;
+
+    /// A member that accepts the connection but answers too late (busy) vs one that refuses it (down).
+    #[tokio::test]
+    async fn a_slow_answer_is_not_an_unreachable_member() {
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap(); // accepts, never answers
+        let slow = format!("http://{}/", busy.local_addr().unwrap());
+        let down = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let a = l.local_addr().unwrap();
+            drop(l);
+            format!("http://{a}/")
+        };
+        let c = reqwest::Client::new();
+        let get = |u: String| {
+            let c = c.clone();
+            async move {
+                c.get(u)
+                    .timeout(std::time::Duration::from_millis(100))
+                    .send()
+                    .await
+                    .unwrap_err()
+            }
+        };
+        let timed_out = get(slow).await;
+        assert!(timed_out.is_timeout());
+        assert!(matches!(
+            append_err(Fail::Down(timed_out)),
+            RPCError::Network(_)
+        ));
+        let refused = get(down).await;
+        assert!(!refused.is_timeout());
+        assert!(matches!(
+            append_err(Fail::Down(refused)),
+            RPCError::Unreachable(_)
+        ));
+        drop(busy);
     }
 }
