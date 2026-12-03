@@ -91,7 +91,7 @@ without these limits, are planned for 0.7.0.
 
 ```toml
 [dependencies]
-talaan-raft = "0.5.1"
+talaan-raft = "0.5"
 ```
 
 License: Apache-2.0

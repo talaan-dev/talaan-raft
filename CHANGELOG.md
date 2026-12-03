@@ -4,6 +4,12 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+- crates.io metadata: homepage and categories; the README's install line says the minor version, so it can't go
+  stale.
+
 ## [0.5.1] - 2026-12-01
 
 ### Security
