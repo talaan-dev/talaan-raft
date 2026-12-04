@@ -409,7 +409,9 @@ impl StateMachine {
             data.events.into_iter().filter(|e| e.seq > have).collect();
         // Only a snapshot that brings this member exactly to its stated head counts: contiguous
         // events from the next one to `data.head` (none when this member is already there), so
-        // the finished install and a restart's `recover` agree on what complete means.
+        // the finished install and a restart's `recover` agree on what complete means. A live
+        // cluster's log has no gaps: compaction and seeding from a compacted store are refused
+        // on members.
         let contiguous = events.iter().zip(have + 1..).all(|(e, want)| e.seq == want);
         let ends = events.last().map_or(have, |e| e.seq);
         if !contiguous || ends != data.head {
