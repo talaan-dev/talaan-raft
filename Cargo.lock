@@ -1559,7 +1559,8 @@ dependencies = [
 [[package]]
 name = "talaan-core"
 version = "0.4.19"
-source = "git+https://github.com/talaan-dev/talaan-core?tag=v0.4.19#bb64246f4119ff0dee2d031a0aef66eeb411ec0e"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7bcfbe9dd29d332a04a2dc9e59ff2225a82bf0cdcc0a41323772723927b1fe52"
 dependencies = [
  "argon2",
  "base64",
@@ -1591,7 +1592,8 @@ dependencies = [
 [[package]]
 name = "talaan-store-redb"
 version = "0.4.3"
-source = "git+https://github.com/talaan-dev/talaan-store-redb?branch=import-batch#a02e5f6041ceac41d37b61c26a56d01db1528bef"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0a617e78e0bd8ff1acc0fc7305e6fad3b44844ef093c67bd15e08c6d24e44f58"
 dependencies = [
  "redb",
  "serde",
