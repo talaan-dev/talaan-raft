@@ -12,8 +12,9 @@ All notable changes to this project are documented here. The format follows
   below the 500 ms election minimum (checked at compile time). A follower that's briefly busy, e.g. writing to disk
   under load, is no longer counted as failed and backed off. Measured in talaan-e2e's `raft-variants` workflow
   (talaan-e2e#16): fewer leader timeouts under load and with a delayed follower, no measurable change in throughput,
-  and no leader churn with a slow or black-holed follower. - crates.io metadata: homepage and categories; the
-  README's install line says the minor version, so it can't go stale.
+  and no leader churn with a slow or black-holed follower.
+- crates.io metadata: homepage and categories; the README's install line says the minor version, so it can't go
+  stale.
 
 ## [0.5.1] - 2026-12-01
 
