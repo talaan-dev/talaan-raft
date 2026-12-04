@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-05
+
 ### Changed
 - **An append that carries entries may wait up to 400 ms for a follower's answer** (it waited 100 ms, openraft's
   heartbeat-derived timeout). Heartbeats keep 100 ms, so a dead member is noticed as fast as before, and 400 ms stays
