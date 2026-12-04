@@ -7,8 +7,8 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Changed
-- **An append that carries entries may wait up to 400 ms for a follower's answer** (it waited 75 ms, openraft's
-  heartbeat-derived timeout). Heartbeats keep 75 ms, so a dead member is noticed as fast as before, and 400 ms stays
+- **An append that carries entries may wait up to 400 ms for a follower's answer** (it waited 100 ms, openraft's
+  heartbeat-derived timeout). Heartbeats keep 100 ms, so a dead member is noticed as fast as before, and 400 ms stays
   below the 500 ms election minimum (checked at compile time). A follower that's briefly busy, e.g. writing to disk
   under load, is no longer counted as failed and backed off. Measured in talaan-e2e's `raft-variants` workflow
   (talaan-e2e#16): fewer leader timeouts under load and with a delayed follower, no measurable change in throughput,
