@@ -312,8 +312,9 @@ impl StateMachine {
             if now != m.from_head {
                 return Err(ioe(format!(
                     "a Raft snapshot install was interrupted, and this member's directory (head {now}) is \
-                     neither as before it (head {}) nor as after it (head {}). Remove this member \
-                     (`talaan cluster remove {id}`) and add it again with an empty data directory",
+                     neither as before it (head {}) nor as after it (head {}). On a healthy member run \
+                     `talaan cluster remove {id}`, then start this member with an empty data directory \
+                     and a new id (Replication guide, \"A member lost its data\")",
                     m.from_head, m.target_head
                 )));
             }
@@ -406,9 +407,18 @@ impl StateMachine {
         }
         let events: Vec<DirectoryEvent> =
             data.events.into_iter().filter(|e| e.seq > have).collect();
-        // What the snapshot says its log ends at, not the last event in hand: only a complete
-        // import may count as finished.
-        let target_head = if events.is_empty() { have } else { data.head };
+        // Only a snapshot that brings this member exactly to its stated head counts: contiguous
+        // events from the next one to `data.head` (none when this member is already there), so
+        // the finished install and a restart's `recover` agree on what complete means.
+        let contiguous = events.iter().zip(have + 1..).all(|(e, want)| e.seq == want);
+        let ends = events.last().map_or(have, |e| e.seq);
+        if !contiguous || ends != data.head {
+            return Err(ioe(format!(
+                "snapshot doesn't continue this member's directory (head {have}) to its head {}",
+                data.head
+            )));
+        }
+        let target_head = data.head;
         put_meta(
             &self.db,
             "installing",
@@ -421,7 +431,8 @@ impl StateMachine {
         // All or nothing (talaan-core `replicate_batch`, with an atomic store): a member that
         // stops during an install restarts with either none or all of them (see `recover`).
         if let Err(e) = self.dir.replicate_batch(&events) {
-            if head(&self.dir)? == have {
+            // Keep the import's error; a failure to read the head leaves the marker for `recover`.
+            if matches!(head(&self.dir), Ok(h) if h == have) {
                 self.clear_installing()?;
             }
             return Err(ioe(e));
@@ -432,7 +443,15 @@ impl StateMachine {
                 "injected: stopped after the snapshot's events were stored",
             ));
         }
-        self.finish_install(&meta, head(&self.dir)?)
+        let now = head(&self.dir)?;
+        if now != target_head {
+            // The store took a batch but its head isn't the snapshot's: leave the marker, so a
+            // restart refuses rather than run on it.
+            return Err(ioe(format!(
+                "snapshot install left the directory at head {now}, expected {target_head}"
+            )));
+        }
+        self.finish_install(&meta, now)
     }
 
     /// Record an installed snapshot (`Applied`, the snapshot record) and drop the marker, in one
@@ -481,7 +500,25 @@ impl StateMachine {
             head: a.head,
         };
         let snap = self.snapshot_of(&rec)?;
-        put_meta(&self.db, "snapshot", &rec)?;
+        // Builds run beside installs: never replace a newer snapshot record (one a concurrent
+        // `finish_install` just wrote) with this older one. Read and write in one transaction.
+        let tx = self.db.begin_write().map_err(ioe)?;
+        {
+            let mut t = tx.open_table(META).map_err(ioe)?;
+            let newer = t
+                .get("snapshot")
+                .map_err(ioe)?
+                .and_then(|v| serde_json::from_slice::<SnapshotRecord>(v.value()).ok())
+                .is_some_and(|cur| cur.head > rec.head);
+            if !newer {
+                t.insert(
+                    "snapshot",
+                    serde_json::to_vec(&rec).map_err(ioe)?.as_slice(),
+                )
+                .map_err(ioe)?;
+            }
+        }
+        tx.commit().map_err(ioe)?;
         Ok(snap)
     }
 }
@@ -655,6 +692,82 @@ mod install_tests {
             let e = reopened.err().expect("must refuse to start");
             assert!(e.contains("talaan cluster remove 1"), "{e}");
             assert!(e.contains("empty data directory"), "{e}");
+        }
+    }
+
+    /// The three ways `recover` finds an interrupted install, set up directly (the atomic store
+    /// never leaves a partial directory, so the refusal needs one made by hand).
+    #[test]
+    fn recover_forgets_finishes_or_refuses_an_interrupted_install() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (head, evs) = snapshot();
+        let mark = |sm: &StateMachine, from, target| {
+            put_meta(
+                &sm.db,
+                "installing",
+                &Installing {
+                    meta: SnapshotMetaOf::<TypeConfig>::default(),
+                    from_head: from,
+                    target_head: target,
+                },
+            )
+            .unwrap()
+        };
+
+        // None of it went in: forgotten, and the member starts.
+        let t = tempfile::tempdir().unwrap();
+        let d = dir(t.path());
+        let (_, sm) = open(&t.path().join("raft.redb"), d.clone(), 1).unwrap();
+        mark(&sm, 0, head);
+        drop(sm);
+        let (_, sm) = open(&t.path().join("raft.redb"), d.clone(), 1).expect("starts");
+        assert!(marker(&sm).is_none(), "forgotten");
+        assert_eq!(d.store().head().unwrap(), 0);
+
+        // Part of it went in (a store that imports one by one): refuses, and says what to do.
+        let t = tempfile::tempdir().unwrap();
+        let d = dir(t.path());
+        let (_, sm) = open(&t.path().join("raft.redb"), d.clone(), 1).unwrap();
+        mark(&sm, 0, head);
+        d.store().import(&evs[0]).unwrap();
+        drop(sm);
+        let e = open(&t.path().join("raft.redb"), d.clone(), 1)
+            .err()
+            .expect("refuses");
+        assert!(
+            e.contains("On a healthy member run `talaan cluster remove 1`"),
+            "{e}"
+        );
+        assert!(e.contains("new id"), "{e}");
+
+        // An empty install (already at the snapshot's head) interrupted: finished.
+        let t = tempfile::tempdir().unwrap();
+        let d = dir(t.path());
+        let (_, sm) = open(&t.path().join("raft.redb"), d.clone(), 1).unwrap();
+        mark(&sm, 0, 0);
+        drop(sm);
+        let (_, sm) = open(&t.path().join("raft.redb"), d.clone(), 1).expect("starts");
+        assert!(marker(&sm).is_none());
+    }
+
+    /// A snapshot whose events stop short of its head (or skip one) isn't installed at all.
+    #[test]
+    fn a_short_or_gapped_snapshot_is_refused_and_leaves_nothing() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (head, evs) = snapshot();
+        for bad in [
+            evs[..evs.len() - 1].to_vec(),
+            [&evs[..1], &evs[2..]].concat(),
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            let d = dir(t.path());
+            let (_, sm) = open(&t.path().join("raft.redb"), d.clone(), 1).unwrap();
+            let e = sm
+                .install(SnapshotMetaOf::<TypeConfig>::default(), bytes(head, bad))
+                .unwrap_err();
+            assert!(e.to_string().contains("doesn't continue"), "{e}");
+            assert_eq!(d.store().head().unwrap(), 0, "nothing imported");
+            assert!(marker(&sm).is_none(), "no marker left");
         }
     }
 
