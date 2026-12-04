@@ -7,6 +7,8 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Changed
+- README: a write sent to a follower is forwarded to the leader (the `talaan` server's default since 0.5.0); the
+  referral is only what a follower without a forwarder answers.
 - crates.io metadata: homepage and categories; the README's install line says the minor version, so it can't go
   stale.
 
