@@ -309,7 +309,7 @@ impl HttpClient {
         &self,
         path: &str,
         body: &B,
-        option: &RPCOption,
+        ttl: std::time::Duration,
     ) -> Result<T, Fail> {
         let body = serde_json::to_vec(body).map_err(|e| Fail::Other(e.to_string()))?;
         let size = body.len();
@@ -319,7 +319,7 @@ impl HttpClient {
             .post(format!("{}/raft/{path}", self.base))
             .bearer_auth(&self.net.secret)
             .header(header::CONTENT_TYPE, "application/json")
-            .timeout(option.soft_ttl())
+            .timeout(ttl)
             .body(body)
             .send()
             .await
@@ -343,6 +343,16 @@ impl HttpClient {
     }
 }
 
+/// An append's timeout: a heartbeat (no entries) keeps openraft's, so the leader notices a dead
+/// member as fast as before; an append with entries may take [`crate::APPEND_TIMEOUT_MS`].
+fn append_ttl(has_entries: bool, soft: std::time::Duration) -> std::time::Duration {
+    if has_entries {
+        soft.max(std::time::Duration::from_millis(crate::APPEND_TIMEOUT_MS))
+    } else {
+        soft
+    }
+}
+
 fn rpc_err(f: Fail) -> RPCError<TypeConfig> {
     match f {
         Fail::Down(e) => RPCError::Unreachable(Unreachable::new(&e)),
@@ -358,8 +368,14 @@ impl RaftNetworkV2<TypeConfig> for HttpClient {
         rpc: AppendEntriesRequest<TypeConfig>,
         option: RPCOption,
     ) -> Result<AppendResult<TypeConfig>, RPCError<TypeConfig>> {
-        let r: StreamAppendResult<TypeConfig> =
-            self.call("append", &rpc, &option).await.map_err(rpc_err)?;
+        let r: StreamAppendResult<TypeConfig> = self
+            .call(
+                "append",
+                &rpc,
+                append_ttl(!rpc.entries.is_empty(), option.soft_ttl()),
+            )
+            .await
+            .map_err(rpc_err)?;
         Ok(r.map_err(Into::into))
     }
 
@@ -368,7 +384,9 @@ impl RaftNetworkV2<TypeConfig> for HttpClient {
         rpc: VoteRequest<TypeConfig>,
         option: RPCOption,
     ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
-        self.call("vote", &rpc, &option).await.map_err(rpc_err)
+        self.call("vote", &rpc, option.soft_ttl())
+            .await
+            .map_err(rpc_err)
     }
 
     async fn pre_vote(
@@ -376,7 +394,9 @@ impl RaftNetworkV2<TypeConfig> for HttpClient {
         rpc: VoteRequest<TypeConfig>,
         option: RPCOption,
     ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
-        self.call("prevote", &rpc, &option).await.map_err(rpc_err)
+        self.call("prevote", &rpc, option.soft_ttl())
+            .await
+            .map_err(rpc_err)
     }
 
     async fn full_snapshot(
@@ -392,7 +412,7 @@ impl RaftNetworkV2<TypeConfig> for HttpClient {
             data: String::from_utf8(snapshot.snapshot.into_inner())
                 .map_err(|e| StreamingError::Network(NetworkError::new(&e)))?,
         };
-        self.call("snapshot", &body, &option)
+        self.call("snapshot", &body, option.soft_ttl())
             .await
             .map_err(|f| match f {
                 Fail::Down(e) => StreamingError::Unreachable(Unreachable::new(&e)),
@@ -430,5 +450,23 @@ mod secret_tests {
             !bearer_ok("", &with("Bearer ")),
             "an empty secret never matches"
         );
+    }
+}
+
+#[cfg(test)]
+mod append_ttl_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn heartbeats_keep_openrafts_ttl_and_appends_wait_longer() {
+        // openraft's TTL for both is one heartbeat interval; the client uses its soft TTL (3/4).
+        let soft = RPCOption::new(Duration::from_millis(crate::HEARTBEAT_MS)).soft_ttl();
+        assert_eq!(soft, Duration::from_millis(75));
+        assert_eq!(append_ttl(false, soft), soft, "a heartbeat keeps 75 ms");
+        assert_eq!(append_ttl(true, soft), Duration::from_millis(400));
+        // Never shorter than what openraft asked for.
+        let long = Duration::from_secs(2);
+        assert_eq!(append_ttl(true, long), long);
     }
 }
