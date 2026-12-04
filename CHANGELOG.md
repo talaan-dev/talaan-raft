@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-05
+
 ### Changed
 - README: a write sent to a follower is forwarded to the leader (the `talaan` server's default since 0.5.0); the
   referral is only what a follower without a forwarder answers.
