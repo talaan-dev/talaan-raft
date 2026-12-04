@@ -1,7 +1,7 @@
 [package]
 name = "talaan-raft"
 description = "Automatic failover for Talaan: a Raft cluster of directory servers"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 rust-version = "1.90"
 license = "Apache-2.0"
@@ -12,7 +12,7 @@ readme = "README.md"
 keywords = ["ldap", "directory", "talaan", "raft", "cluster"]
 
 [dependencies]
-talaan-core = "0.4.3"
+talaan-core = "0.4.19"
 openraft = { version = "0.10.1", default-features = false, features = ["tokio-rt", "serde", "type-alias"] }
 redb = "5.0.0"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -24,7 +24,7 @@ reqwest = { version = "0.13.5", default-features = false, features = ["rustls", 
 tracing = "0.1.44"
 
 [dev-dependencies]
-talaan-store-redb = "0.4.0"
+talaan-store-redb = "0.4.3"
 tempfile = "3.27.0"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 openraft = { version = "0.10.1", default-features = false, features = ["tokio-rt", "serde", "type-alias"] }

@@ -13,8 +13,29 @@ All notable changes to this project are documented here. The format follows
   under load, is no longer counted as failed and backed off. Measured in talaan-e2e's `raft-variants` workflow
   (talaan-e2e#16): fewer leader timeouts under load and with a delayed follower, no measurable change in throughput,
   and no leader churn with a slow or black-holed follower.
+
+## [0.5.2] - 2026-12-05
+
+### Changed
+- README: a write sent to a follower is forwarded to the leader (the `talaan` server's default since 0.5.0); the
+  referral is only what a follower without a forwarder answers.
 - crates.io metadata: homepage and categories; the README's install line says the minor version, so it can't go
   stale.
+
+### Fixed
+- **A member that stopped while installing a snapshot could restart half-installed.** The install imported the
+  snapshot's events one at a time and recorded it as applied only afterwards, so a crash in between left some of the
+  events in and the old log position recorded. It now writes an "installing" marker first, imports the events in one
+  batch (talaan-core 0.4.19 `replicate_batch`, all or nothing with talaan-store-redb 0.4.3), then records the install
+  and drops the marker in one write. At restart, a member with all of the snapshot in finishes recording it; one with
+  none of it forgets the install, and the leader sends it again; one with only part of it (a store that can't import
+  atomically) refuses to start and says to run `talaan cluster remove <id>` on a healthy member and start it again
+  with an empty data directory and a new id. All or nothing needs a store with an atomic `import_batch`
+  (talaan-store-redb 0.4.3 or later); with an older store an interrupted install is refused at restart instead.
+  A snapshot whose events don't continue the member's directory exactly to its head is refused before anything is
+  written.
+- `Cluster::start` refuses `with_snapshot_every(0)` (`cluster.snapshot_every = 0` in Talaan) instead of passing it
+  to openraft, which would snapshot the whole event log at every commit. Nothing is created; give at least 1.
 
 ## [0.5.1] - 2026-12-01
 
