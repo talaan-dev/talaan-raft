@@ -12,6 +12,10 @@ All notable changes to this project are documented here. The format follows
 - crates.io metadata: homepage and categories; the README's install line says the minor version, so it can't go
   stale.
 
+### Fixed
+- `Cluster::start` refuses `with_snapshot_every(0)` (`cluster.snapshot_every = 0` in Talaan) instead of passing it
+  to openraft, which would snapshot the whole event log at every commit. Nothing is created; give at least 1.
+
 ## [0.5.1] - 2026-12-01
 
 ### Security
