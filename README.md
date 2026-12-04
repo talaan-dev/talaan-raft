@@ -8,8 +8,10 @@ Built into the `talaan` server (`[cluster]`, or the chart's `cluster.enabled`); 
 Part of [Talaan](https://github.com/talaan-dev/talaan), a lightweight LDAPv3 + SCIM directory server with a full
 change history. The leader validates each write; a majority agrees on it through
 [openraft](https://github.com/databendlabs/openraft); every member applies it. If the leader dies, the others elect a
-new one in about a second, and no acknowledged write is lost. Writes sent to a follower get an LDAP referral to the
-leader. See [DESIGN.md](DESIGN.md).
+new one in about a second, and no acknowledged write is lost. A write sent to a follower is forwarded to the leader
+([write forwarding](#write-forwarding); the `talaan` server does this by default since 0.5.0), so a client can write
+to any member; without a forwarder, the follower answers with an LDAP referral to the leader. See
+[DESIGN.md](DESIGN.md).
 
 ## HTTP API (Bearer cluster secret)
 

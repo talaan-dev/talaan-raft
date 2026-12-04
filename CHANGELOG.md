@@ -13,8 +13,14 @@ All notable changes to this project are documented here. The format follows
   under load, is no longer counted as failed and backed off. Measured in talaan-e2e's `raft-variants` workflow
   (talaan-e2e#16): fewer leader timeouts under load and with a delayed follower, no measurable change in throughput,
   and no leader churn with a slow or black-holed follower.
+- README: a write sent to a follower is forwarded to the leader (the `talaan` server's default since 0.5.0); the
+  referral is only what a follower without a forwarder answers.
 - crates.io metadata: homepage and categories; the README's install line says the minor version, so it can't go
   stale.
+
+### Fixed
+- `Cluster::start` refuses `with_snapshot_every(0)` (`cluster.snapshot_every = 0` in Talaan) instead of passing it
+  to openraft, which would snapshot the whole event log at every commit. Nothing is created; give at least 1.
 
 ## [0.5.1] - 2026-12-01
 

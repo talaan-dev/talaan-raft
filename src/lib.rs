@@ -118,6 +118,7 @@ impl Cluster {
     }
 
     /// Snapshot (and drop older Raft log entries) every `n` entries instead of every 10 000.
+    /// `n` must be at least 1: [`Cluster::start`] refuses 0.
     pub fn with_snapshot_every(self, n: u64) -> Self {
         let _ = self.shared.snapshot_every.set(n);
         self
@@ -140,6 +141,13 @@ impl Cluster {
             openraft::network::NetSnapshot<TypeConfig, SnapshotData = std::io::Cursor<Vec<u8>>>,
     {
         let every = self.shared.snapshot_every.get().copied().unwrap_or(10_000);
+        if every == 0 {
+            // openraft would snapshot at every commit, and a snapshot is the whole event log.
+            return Err(
+                "snapshot_every = 0: give at least 1 (Raft log entries between snapshots; the default is 10000)"
+                    .into(),
+            );
+        }
         let _ = self.shared.dir.set(Arc::downgrade(&dir));
         let path = data_dir.join("raft.redb");
         let id = self.shared.id;
