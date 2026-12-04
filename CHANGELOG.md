@@ -13,6 +13,17 @@ All notable changes to this project are documented here. The format follows
   stale.
 
 ### Fixed
+- **A member that stopped while installing a snapshot could restart half-installed.** The install imported the
+  snapshot's events one at a time and recorded it as applied only afterwards, so a crash in between left some of the
+  events in and the old log position recorded. It now writes an "installing" marker first, imports the events in one
+  batch (talaan-core 0.4.19 `replicate_batch`, all or nothing with talaan-store-redb 0.4.3), then records the install
+  and drops the marker in one write. At restart, a member with all of the snapshot in finishes recording it; one with
+  none of it forgets the install, and the leader sends it again; one with only part of it (a store that can't import
+  atomically) refuses to start and says to run `talaan cluster remove <id>` on a healthy member and start it again
+  with an empty data directory and a new id. All or nothing needs a store with an atomic `import_batch`
+  (talaan-store-redb 0.4.3 or later); with an older store an interrupted install is refused at restart instead.
+  A snapshot whose events don't continue the member's directory exactly to its head is refused before anything is
+  written.
 - `Cluster::start` refuses `with_snapshot_every(0)` (`cluster.snapshot_every = 0` in Talaan) instead of passing it
   to openraft, which would snapshot the whole event log at every commit. Nothing is created; give at least 1.
 
