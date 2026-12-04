@@ -218,6 +218,22 @@ struct SnapshotRecord {
     head: u64,
 }
 
+/// Written to raft.redb before a snapshot's events go into the directory, removed once
+/// `Applied` and the snapshot record say so. If a member stops in between, `recover` finishes the
+/// install or drops it, from the directory's head alone (the batch is all or nothing).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Installing {
+    meta: SnapshotMetaOf<TypeConfig>,
+    /// The directory's head before the install, and what it is once the snapshot is in.
+    from_head: u64,
+    target_head: u64,
+}
+
+/// Test hook: fail an install after its events are stored and before it is recorded, as a
+/// crash there would.
+#[cfg(test)]
+static FAIL_AFTER_IMPORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[derive(Serialize, Deserialize)]
 struct SnapshotData {
     head: u64,
@@ -278,14 +294,32 @@ pub(crate) fn open(
         db: db.clone(),
         dir,
     };
-    sm.recover().map_err(|e| e.to_string())?;
+    sm.recover(id).map_err(|e| e.to_string())?;
     Ok((LogStore { db }, sm))
 }
 
 impl StateMachine {
     /// `Applied` is saved after the directory commit, so a crash in between leaves the
     /// directory exactly one entry ahead (commits are atomic). That entry is the next one.
-    fn recover(&self) -> io::Result<()> {
+    fn recover(&self, id: u64) -> io::Result<()> {
+        if let Some(m) = get_meta::<Installing>(&self.db, "installing")? {
+            let now = head(&self.dir)?;
+            if now == m.target_head {
+                // The snapshot's events are all in: record what the install would have.
+                self.finish_install(&m.meta, now)?;
+                return Ok(());
+            }
+            if now != m.from_head {
+                return Err(ioe(format!(
+                    "a Raft snapshot install was interrupted, and this member's directory (head {now}) is \
+                     neither as before it (head {}) nor as after it (head {}). Remove this member \
+                     (`talaan cluster remove {id}`) and add it again with an empty data directory",
+                    m.from_head, m.target_head
+                )));
+            }
+            // None of them went in: forget the install; the leader sends the snapshot again.
+            self.clear_installing()?;
+        }
         let mut a: Applied = get_meta(&self.db, "applied")?.unwrap_or_default();
         let now = head(&self.dir)?;
         if now == a.head {
@@ -370,16 +404,71 @@ impl StateMachine {
         if have > data.head {
             return Err(ioe("snapshot is older than this member's directory"));
         }
-        for ev in data.events.iter().filter(|e| e.seq > have) {
-            self.dir.replicate(ev).map_err(ioe)?;
+        let events: Vec<DirectoryEvent> =
+            data.events.into_iter().filter(|e| e.seq > have).collect();
+        // What the snapshot says its log ends at, not the last event in hand: only a complete
+        // import may count as finished.
+        let target_head = if events.is_empty() { have } else { data.head };
+        put_meta(
+            &self.db,
+            "installing",
+            &Installing {
+                meta: meta.clone(),
+                from_head: have,
+                target_head,
+            },
+        )?;
+        // All or nothing (talaan-core `replicate_batch`, with an atomic store): a member that
+        // stops during an install restarts with either none or all of them (see `recover`).
+        if let Err(e) = self.dir.replicate_batch(&events) {
+            if head(&self.dir)? == have {
+                self.clear_installing()?;
+            }
+            return Err(ioe(e));
         }
+        #[cfg(test)]
+        if FAIL_AFTER_IMPORT.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(ioe(
+                "injected: stopped after the snapshot's events were stored",
+            ));
+        }
+        self.finish_install(&meta, head(&self.dir)?)
+    }
+
+    /// Record an installed snapshot (`Applied`, the snapshot record) and drop the marker, in one
+    /// write: a member that stops here finds either the marker or the finished install.
+    fn finish_install(&self, meta: &SnapshotMetaOf<TypeConfig>, now: u64) -> io::Result<()> {
         let a = Applied {
             log_id: meta.last_log_id,
             membership: meta.last_membership.clone(),
-            head: head(&self.dir)?,
+            head: now,
         };
-        put_meta(&self.db, "applied", &a)?;
-        put_meta(&self.db, "snapshot", &SnapshotRecord { meta, head: a.head })
+        let rec = SnapshotRecord {
+            meta: meta.clone(),
+            head: now,
+        };
+        let tx = self.db.begin_write().map_err(ioe)?;
+        {
+            let mut t = tx.open_table(META).map_err(ioe)?;
+            t.insert("applied", serde_json::to_vec(&a).map_err(ioe)?.as_slice())
+                .map_err(ioe)?;
+            t.insert(
+                "snapshot",
+                serde_json::to_vec(&rec).map_err(ioe)?.as_slice(),
+            )
+            .map_err(ioe)?;
+            t.remove("installing").map_err(ioe)?;
+        }
+        tx.commit().map_err(ioe)
+    }
+
+    fn clear_installing(&self) -> io::Result<()> {
+        let tx = self.db.begin_write().map_err(ioe)?;
+        tx.open_table(META)
+            .map_err(ioe)?
+            .remove("installing")
+            .map_err(ioe)?;
+        tx.commit().map_err(ioe)
     }
 
     fn build(&self) -> io::Result<SnapshotOf<TypeConfig, Cursor<Vec<u8>>>> {
@@ -467,5 +556,119 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             },
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod install_tests {
+    //! A member that stops in the middle of installing a snapshot restarts cleanly: with all of
+    //! the snapshot in, `recover` records it; with none of it, it forgets the install; with part
+    //! of it (a store that can't import atomically), it refuses to start and says what to do.
+    use super::*;
+    use std::sync::atomic::Ordering;
+    use std::sync::{Arc, Mutex};
+    use talaan_core::{Entry, Principal};
+
+    /// `FAIL_AFTER_IMPORT` is process-wide: these tests take turns.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn dir(path: &Path) -> Arc<Directory> {
+        let store = talaan_store_redb::RedbStore::open(&path.join("talaan.redb")).unwrap();
+        Arc::new(Directory::new(Arc::new(store), vec![], "dc=x", "cn=admin,dc=x", "pw").unwrap())
+    }
+
+    /// A primary's whole log (bootstrap and two people) as a snapshot.
+    fn snapshot() -> (u64, Vec<DirectoryEvent>) {
+        let t = tempfile::tempdir().unwrap();
+        let d = dir(t.path());
+        d.bootstrap(&["dc=x".into()]).unwrap();
+        for u in ["ann", "bob"] {
+            d.add(
+                &Principal::Admin("cn=test".into()),
+                Entry::new(format!("uid={u},dc=x"))
+                    .with("objectClass", &["top", "inetOrgPerson"])
+                    .with("uid", &[u])
+                    .with("cn", &[u])
+                    .with("sn", &[u]),
+            )
+            .unwrap();
+        }
+        let evs = d.store().events_after(0, usize::MAX).unwrap();
+        (d.store().head().unwrap(), evs)
+    }
+
+    fn bytes(head: u64, events: Vec<DirectoryEvent>) -> Cursor<Vec<u8>> {
+        Cursor::new(serde_json::to_vec(&SnapshotData { head, events }).unwrap())
+    }
+
+    fn marker(sm: &StateMachine) -> Option<Installing> {
+        get_meta(&sm.db, "installing").unwrap()
+    }
+
+    #[test]
+    fn stopped_after_the_events_went_in_the_install_is_finished_at_restart() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let d = dir(t.path());
+        let (_, sm) = open(&t.path().join("raft.redb"), d.clone(), 1).unwrap();
+        let (head, evs) = snapshot();
+
+        FAIL_AFTER_IMPORT.store(true, Ordering::SeqCst);
+        let r = sm.install(SnapshotMetaOf::<TypeConfig>::default(), bytes(head, evs));
+        FAIL_AFTER_IMPORT.store(false, Ordering::SeqCst);
+        assert!(r.is_err(), "the injected stop");
+        assert_eq!(d.store().head().unwrap(), head, "the events are in");
+        assert!(marker(&sm).is_some(), "but the install isn't recorded");
+
+        drop(sm);
+        let (_, sm) = open(&t.path().join("raft.redb"), d.clone(), 1).expect("restarts");
+        assert!(marker(&sm).is_none());
+        let a: Applied = get_meta(&sm.db, "applied").unwrap().unwrap();
+        assert_eq!(a.head, head, "recorded as installed");
+        let rec: SnapshotRecord = get_meta(&sm.db, "snapshot").unwrap().unwrap();
+        assert_eq!(rec.head, head);
+    }
+
+    #[test]
+    fn a_batch_the_store_refuses_leaves_a_clean_restart_or_a_clear_refusal() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let d = dir(t.path());
+        let (_, sm) = open(&t.path().join("raft.redb"), d.clone(), 1).unwrap();
+        let (head, evs) = snapshot();
+        // The same event twice: the store takes the first and refuses the second.
+        let bad = vec![evs[0].clone(), evs[0].clone()];
+        assert!(
+            sm.install(SnapshotMetaOf::<TypeConfig>::default(), bytes(head, bad))
+                .is_err()
+        );
+        drop(sm);
+        let reopened = open(&t.path().join("raft.redb"), d.clone(), 1);
+        if d.store().head().unwrap() == 0 {
+            // An atomic store (`import_batch` in one transaction): nothing went in, so the
+            // marker is gone and the member restarts; the leader sends the snapshot again.
+            let (_, sm) = reopened.expect("restarts");
+            assert!(marker(&sm).is_none());
+        } else {
+            // A store that imports one by one kept the first event: neither state, so refuse
+            // and say how to recover.
+            let e = reopened.err().expect("must refuse to start");
+            assert!(e.contains("talaan cluster remove 1"), "{e}");
+            assert!(e.contains("empty data directory"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_normal_install_leaves_no_marker() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let d = dir(t.path());
+        let (_, sm) = open(&t.path().join("raft.redb"), d.clone(), 1).unwrap();
+        let (head, evs) = snapshot();
+        sm.install(SnapshotMetaOf::<TypeConfig>::default(), bytes(head, evs))
+            .unwrap();
+        assert!(marker(&sm).is_none());
+        let a: Applied = get_meta(&sm.db, "applied").unwrap().unwrap();
+        assert_eq!(a.head, head);
     }
 }
