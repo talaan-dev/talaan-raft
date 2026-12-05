@@ -11,13 +11,14 @@ use axum::{
     response::{IntoResponse, Response},
     routing::post,
 };
-use openraft::alias::{SnapshotMetaOf, SnapshotOf, VoteOf};
+use openraft::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, VoteOf};
 use openraft::errors::{NetworkError, RPCError, ReplicationClosed, StreamingError, Unreachable};
 use openraft::network::{RPCOption, RaftNetworkFactory, v2::RaftNetworkV2};
 use openraft::raft::{
     AppendEntriesRequest, AppendResult, SnapshotResponse, StreamAppendResult, VoteRequest,
     VoteResponse,
 };
+use openraft::vote::RaftLeaderId;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::future::Future;
 use std::io::Cursor;
@@ -259,11 +260,49 @@ async fn vote(State(s): State<Arc<Srv>>, h: HeaderMap, body: Bytes) -> Response 
     reply(s.raft.vote(req).await)
 }
 
+/// Why a snapshot cannot be installed next to this vote and committed log id, or `None` when it
+/// can. openraft's `install_full_snapshot` panics on these inputs in release builds too, so they
+/// are refused before the call. The vote is not checked for acceptance: both shapes are
+/// impossible for a protocol-following leader, so refusing them whatever the vote is safe.
+fn inconsistent_snapshot(
+    vote: &VoteOf<TypeConfig>,
+    meta: &SnapshotMetaOf<TypeConfig>,
+    committed: Option<&LogIdOf<TypeConfig>>,
+) -> Option<String> {
+    // No last log id: openraft returns without installing.
+    let last = meta.last_log_id.as_ref()?;
+    // Same comparison as openraft: a snapshot no greater than the committed log id is not installed.
+    if let Some(c) = committed.filter(|c| last > c && last.index() <= c.index()) {
+        return Some(format!(
+            "snapshot last log id {last} is greater than the committed log id {c} but not at a greater index"
+        ));
+    }
+    let leader = vote.leader_id().to_committed();
+    (last.committed_leader_id() > &leader)
+        .then(|| format!("snapshot last log id {last} is beyond the leadership of vote {vote}"))
+}
+
 async fn snapshot(State(s): State<Arc<Srv>>, h: HeaderMap, body: Bytes) -> Response {
     let b: SnapshotBody = match parse(&s, &h, &body) {
         Ok(b) => b,
         Err(r) => return r,
     };
+    // Read from RaftCore, not from the metrics watch, which can lag behind the committed log id.
+    // It can still advance between this read and the install (an append from the leader), which
+    // this check cannot see; openraft's own assertion would then still fire. Closing that window
+    // needs an openraft call that checks and installs atomically. Refusing is safe: the sender retries.
+    let committed = match s
+        .raft
+        .with_raft_state(|st| st.local_committed().cloned())
+        .await
+    {
+        Ok(c) => c,
+        Err(e) => return (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
+    };
+    if let Some(why) = inconsistent_snapshot(&b.vote, &b.meta, committed.as_ref()) {
+        tracing::warn!("refusing snapshot: {why}");
+        return (StatusCode::UNPROCESSABLE_ENTITY, why).into_response();
+    }
     let snap = SnapshotOf::<TypeConfig, Cursor<Vec<u8>>> {
         meta: b.meta,
         snapshot: Cursor::new(b.data.into_bytes()),
