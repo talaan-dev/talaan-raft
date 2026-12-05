@@ -3,12 +3,14 @@
 //! member keeps running. A consistent snapshot still installs over the same route.
 
 use openraft::Vote;
-use openraft::alias::{LogIdOf, SnapshotMetaOf, VoteOf};
+use openraft::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, VoteOf};
+use openraft::raft::AppendEntriesRequest;
 use openraft::rt::WatchReceiver;
 use openraft::vote::RaftLeaderId;
 use openraft::{LogId, impls::leader_id_std::LeaderId};
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -64,9 +66,9 @@ async fn serve(raft: &TalaanRaft, cluster: &Cluster) -> String {
     format!("http://{addr}")
 }
 
-async fn post(base: &str, body: &Body) -> (reqwest::StatusCode, String) {
+async fn post<T: Serialize>(base: &str, path: &str, body: &T) -> (reqwest::StatusCode, String) {
     let resp = reqwest::Client::new()
-        .post(format!("{base}/raft/snapshot"))
+        .post(format!("{base}{path}"))
         .bearer_auth(SECRET)
         .json(body)
         .send()
@@ -75,18 +77,14 @@ async fn post(base: &str, body: &Body) -> (reqwest::StatusCode, String) {
     (resp.status(), resp.text().await.unwrap())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn inconsistent_snapshots_are_refused_and_consistent_ones_install() {
-    // Member 1 leads a one-member cluster and takes a snapshot.
-    let tmp_a = tempfile::tempdir().unwrap();
+/// Member 1 leads a one-member cluster and has built a snapshot.
+async fn leader_with_snapshot(
+    tmp: &Path,
+) -> (Cluster, TalaanRaft, SnapshotOf<TypeConfig, Cursor<Vec<u8>>>) {
     let cluster_a = Cluster::new(1).with_release("0.7.0", "0.7.0");
     let net = LocalNetwork::default();
     let raft_a = cluster_a
-        .start(
-            directory(&cluster_a, tmp_a.path()),
-            tmp_a.path(),
-            net.clone(),
-        )
+        .start(directory(&cluster_a, tmp), tmp, net.clone())
         .await
         .unwrap();
     net.add(1, raft_a.clone());
@@ -96,10 +94,7 @@ async fn inconsistent_snapshots_are_refused_and_consistent_ones_install() {
         .unwrap();
     let start = Instant::now();
     while talaan_raft::status(&raft_a).leader != Some(1) {
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "no leader elected"
-        );
+        assert!(start.elapsed() < Duration::from_secs(10), "no leader elected");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     raft_a.trigger().snapshot().await.unwrap();
@@ -107,12 +102,17 @@ async fn inconsistent_snapshots_are_refused_and_consistent_ones_install() {
         if let Some(s) = raft_a.get_snapshot().await.unwrap() {
             break s;
         }
-        assert!(
-            start.elapsed() < Duration::from_secs(10),
-            "no snapshot built"
-        );
+        assert!(start.elapsed() < Duration::from_secs(10), "no snapshot built");
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
+    (cluster_a, raft_a, snap)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inconsistent_snapshots_are_refused_and_consistent_ones_install() {
+    let start = Instant::now();
+    let tmp_a = tempfile::tempdir().unwrap();
+    let (cluster_a, raft_a, snap) = leader_with_snapshot(tmp_a.path()).await;
     let base_a = serve(&raft_a, &cluster_a).await;
 
     let (vote, committed) = {
@@ -128,6 +128,7 @@ async fn inconsistent_snapshots_are_refused_and_consistent_ones_install() {
     meta_a.last_log_id = Some(log_id(term + 1, index + 1));
     let (status, text) = post(
         &base_a,
+        "/raft/snapshot",
         &Body {
             vote,
             meta: meta_a,
@@ -145,6 +146,7 @@ async fn inconsistent_snapshots_are_refused_and_consistent_ones_install() {
     let later_vote: VoteOf<TypeConfig> = Vote::new_committed(term + 1, 1);
     let (status, text) = post(
         &base_a,
+        "/raft/snapshot",
         &Body {
             vote: later_vote,
             meta: meta_b,
@@ -178,6 +180,7 @@ async fn inconsistent_snapshots_are_refused_and_consistent_ones_install() {
     let last = snap.meta.last_log_id;
     let (status, text) = post(
         &base_b,
+        "/raft/snapshot",
         &Body {
             vote,
             meta: snap.meta,
@@ -198,4 +201,43 @@ async fn inconsistent_snapshots_are_refused_and_consistent_ones_install() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     assert_eq!(installed, last);
+}
+
+/// An append and a snapshot sent to the same member at once both complete. Both take the append
+/// gate; neither waits on the other, so this must not deadlock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_concurrent_append_and_snapshot_both_complete() {
+    let tmp_a = tempfile::tempdir().unwrap();
+    // The cluster is kept alive for the leader's lifetime.
+    let (_cluster_a, raft_a, snap) = leader_with_snapshot(tmp_a.path()).await;
+    let vote = raft_a.metrics().borrow_watched().clone().vote;
+    let data = String::from_utf8(snap.snapshot.into_inner()).unwrap();
+
+    // A fresh member 2 takes the snapshot and the append, both under the leader's vote.
+    let tmp_b = tempfile::tempdir().unwrap();
+    let cluster_b = Cluster::new(2).with_release("0.7.0", "0.7.0");
+    let raft_b = cluster_b
+        .start(directory(&cluster_b, tmp_b.path()), tmp_b.path(), LocalNetwork::default())
+        .await
+        .unwrap();
+    let base_b = serve(&raft_b, &cluster_b).await;
+
+    let append = AppendEntriesRequest::<TypeConfig> {
+        vote: vote.clone(),
+        prev_log_id: None,
+        entries: vec![],
+        leader_commit: None,
+    };
+    let body = Body { vote, meta: snap.meta.clone(), data };
+    let both = async {
+        tokio::join!(
+            post(&base_b, "/raft/append", &append),
+            post(&base_b, "/raft/snapshot", &body),
+        )
+    };
+    let (append_res, snapshot_res) = tokio::time::timeout(Duration::from_secs(20), both)
+        .await
+        .expect("an append and a snapshot sent together did not both complete");
+    assert_eq!(snapshot_res.0, reqwest::StatusCode::OK, "{}", snapshot_res.1);
+    assert_eq!(append_res.0, reqwest::StatusCode::OK, "{}", append_res.1);
 }
