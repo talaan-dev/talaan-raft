@@ -398,13 +398,18 @@ async fn joining_never_sends_the_cluster_secret_to_the_joiner_url() {
         );
     }
 
-    // A URL that fails the member check is refused before anything is sent to it.
-    let r = add(&format!(
-        "ftp://{}",
-        bad_scheme_host.trim_start_matches("http://")
-    ))
-    .await
-    .unwrap();
+    // A valid http raft_url on a member that fails the check (bad ldap_url) is refused before
+    // anything is sent to the raft_url.
+    let r = http
+        .post(format!("{base}/raft/members"))
+        .bearer_auth(SECRET)
+        .json(&serde_json::json!({
+            "id": 9,
+            "member": { "raft_url": bad_scheme_host, "ldap_url": "ftp://j:389", "api_url": "" }
+        }))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(r.status(), 422);
     assert!(r.text().await.unwrap().contains("not a valid URL"));
     assert!(
