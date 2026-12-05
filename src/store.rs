@@ -1,7 +1,7 @@
 //! The Raft log (its own redb file) and the state machine (Talaan's `Directory`).
 
 use crate::access::Access;
-use crate::{Entry, TypeConfig};
+use crate::{COMPACT_WINDOW, Compactor, Entry, TypeConfig};
 use futures_util::{Stream, TryStreamExt};
 use openraft::alias::{EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf};
 use openraft::entry::RaftEntry;
@@ -216,14 +216,21 @@ struct Applied {
     revoked: BTreeSet<u64>,
 }
 
-/// A snapshot is the event log up to `head`; the log is append-only, so it can be re-read later.
+/// The newest snapshot this member built or installed: its meta, head, revoked set and cut. Its
+/// bytes live under `SNAPSHOT_BODY` in the same transaction, so serving never rebuilds them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SnapshotRecord {
     meta: SnapshotMetaOf<TypeConfig>,
     head: u64,
     #[serde(default)]
     revoked: BTreeSet<u64>,
+    /// The cut the snapshot's events were compacted to (0: none, formats 1 and 2).
+    #[serde(default)]
+    compacted_before: u64,
 }
+
+/// The stored bytes of the newest snapshot (see `SnapshotRecord`).
+const SNAPSHOT_BODY: &str = "snapshot_body";
 
 /// Written to raft.redb before a snapshot's events go into the directory, removed once
 /// `Applied` and the snapshot record say so. If a member stops in between, `recover` finishes the
@@ -237,6 +244,9 @@ struct Installing {
     /// The revoked set the snapshot carries, recorded once the install finishes.
     #[serde(default)]
     revoked: BTreeSet<u64>,
+    /// The cut the snapshot carries (format 3); the steps to it run after the import.
+    #[serde(default)]
+    compacted_before: u64,
 }
 
 /// Test hook: fail an install after its events are stored and before it is recorded, as a
@@ -264,9 +274,94 @@ fn is_format_one(format: &u32) -> bool {
     *format == 1
 }
 
+/// Format 3 (the cut and the revoked set, with the kept events). It has no `events` key, which a
+/// 0.7.1 reader requires, so a 0.7.1 member refuses it instead of installing it without its cut.
+/// `deny_unknown_fields`: a later format is refused, not read as this one.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SnapshotV3 {
+    head: u64,
+    format: u32,
+    compacted_before: u64,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    revoked: BTreeSet<u64>,
+    kept: Vec<DirectoryEvent>,
+}
+
+/// A snapshot body read in any format this member knows.
+struct Decoded {
+    head: u64,
+    format: u32,
+    compacted_before: u64,
+    revoked: BTreeSet<u64>,
+    events: Vec<DirectoryEvent>,
+}
+
+fn decode(bytes: &[u8]) -> io::Result<Decoded> {
+    let v: serde_json::Value = serde_json::from_slice(bytes).map_err(ioe)?;
+    if v.get("format").and_then(|f| f.as_u64()) == Some(3) {
+        let s: SnapshotV3 = serde_json::from_value(v).map_err(ioe)?;
+        return Ok(Decoded {
+            head: s.head,
+            format: 3,
+            compacted_before: s.compacted_before,
+            revoked: s.revoked,
+            events: s.kept,
+        });
+    }
+    let d: SnapshotData = serde_json::from_value(v).map_err(ioe)?;
+    check_format(d.format)?;
+    Ok(Decoded {
+        head: d.head,
+        format: d.format,
+        compacted_before: 0,
+        revoked: d.revoked,
+        events: d.events,
+    })
+}
+
+/// The bytes of a snapshot in `format` (1 and 2 keep the 0.7.1 and format-2 layouts).
+fn encode(
+    head: u64,
+    format: u32,
+    compacted_before: u64,
+    revoked: &BTreeSet<u64>,
+    events: Vec<DirectoryEvent>,
+) -> io::Result<Vec<u8>> {
+    let bytes = if format == 3 {
+        serde_json::to_vec(&SnapshotV3 {
+            head,
+            format,
+            compacted_before,
+            revoked: revoked.clone(),
+            kept: events,
+        })
+    } else {
+        serde_json::to_vec(&SnapshotData {
+            head,
+            events,
+            format,
+            revoked: revoked.clone(),
+        })
+    };
+    bytes.map_err(ioe)
+}
+
+/// The lowest format the committed state needs (design 5, minimal-format rule): 3 once history was
+/// compacted, else 2 once a Revoke committed, else 1. A writer never writes a higher one.
+fn snapshot_format(revoked: bool, compacted: bool) -> u32 {
+    if compacted {
+        3
+    } else if revoked {
+        2
+    } else {
+        1
+    }
+}
+
 /// The formats this member reads. A newer one is refused, not guessed at.
 fn check_format(format: u32) -> io::Result<()> {
-    if (1..=2).contains(&format) {
+    if (1..=3).contains(&format) {
         Ok(())
     } else {
         Err(ioe(format!(
@@ -280,7 +375,11 @@ pub struct StateMachine {
     db: Arc<Database>,
     dir: Arc<Directory>,
     access: Arc<Access>,
+    compactor: Option<Arc<dyn Compactor>>,
 }
+
+/// Events per page when a snapshot is built (each page is read in its own transaction).
+const BUILD_PAGE: usize = 1000;
 
 fn head(dir: &Directory) -> io::Result<u64> {
     dir.store().head().map_err(ioe)
@@ -311,6 +410,7 @@ pub(crate) fn open(
     dir: Arc<Directory>,
     id: u64,
     access: Arc<Access>,
+    compactor: Option<Arc<dyn Compactor>>,
 ) -> Result<(LogStore, StateMachine), String> {
     let db = Arc::new(Database::create(path).map_err(|e| e.to_string())?);
     // This Raft state belongs to one member id. Starting it under another (a changed
@@ -331,8 +431,12 @@ pub(crate) fn open(
         db: db.clone(),
         dir,
         access: access.clone(),
+        compactor,
     };
     sm.recover(id).map_err(|e| e.to_string())?;
+    // A record from before snapshot bytes were stored (0.7.1, phase 1) gets its bytes now, from
+    // the state it describes, so serving never has to build one.
+    sm.ensure_snapshot_body().map_err(|e| e.to_string())?;
     let a: Applied = get_meta(&db, "applied")
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
@@ -347,8 +451,10 @@ impl StateMachine {
         if let Some(m) = get_meta::<Installing>(&self.db, "installing")? {
             let now = head(&self.dir)?;
             if now == m.target_head {
-                // The snapshot's events are all in: record what the install would have.
-                self.finish_install(&m.meta, now, m.revoked)?;
+                // The snapshot's events are all in: the cut steps (resumed from the scan point),
+                // then record what the install would have. The bytes are rebuilt at open.
+                self.compact_to(m.compacted_before)?;
+                self.finish_install(&m.meta, now, m.revoked, m.compacted_before, None)?;
                 return Ok(());
             }
             if now != m.from_head {
@@ -389,34 +495,82 @@ impl StateMachine {
         put_meta(&self.db, "applied", &a)
     }
 
-    fn events_upto(&self, upto: u64) -> io::Result<Vec<DirectoryEvent>> {
+    /// The directory's scan point. Without a compactor the store's boundary is the best this member
+    /// knows: a 0 here would let a build write a format 1 body over rows that were compacted.
+    fn scanned(&self) -> io::Result<u64> {
+        match &self.compactor {
+            Some(k) => k.compacted_scanned(),
+            None => self.dir.store().compacted_before().map_err(ioe),
+        }
+    }
+
+    /// The kept events up to `upto`, a page at a time. `None` when a compaction moved the scan point
+    /// off `scanned` while the pages were read: the caller starts over. Pages are read without the
+    /// Raft lock, so a compaction can land between them; only the scan point says it did.
+    fn kept_upto(&self, upto: u64, scanned: u64) -> io::Result<Option<Vec<DirectoryEvent>>> {
         let mut out = Vec::new();
         let mut after = 0;
         while after < upto {
-            let page = self.dir.store().events_after(after, 1000).map_err(ioe)?;
+            let page = self
+                .dir
+                .store()
+                .events_after(after, BUILD_PAGE)
+                .map_err(ioe)?;
             let Some(last) = page.last() else { break };
             after = last.seq;
             out.extend(page.into_iter().filter(|e| e.seq <= upto));
+            if self.scanned()? != scanned {
+                return Ok(None);
+            }
         }
-        Ok(out)
+        Ok(Some(out))
     }
 
-    fn snapshot_of(
-        &self,
-        rec: &SnapshotRecord,
-    ) -> io::Result<SnapshotOf<TypeConfig, Cursor<Vec<u8>>>> {
-        // shortcut: the whole log in memory as JSON; stream it once directories exceed ~100k events.
-        let data = SnapshotData {
-            head: rec.head,
-            events: self.events_upto(rec.head)?,
-            format: if rec.revoked.is_empty() { 1 } else { 2 },
-            revoked: rec.revoked.clone(),
-        };
-        Ok(SnapshotOf::<TypeConfig, Cursor<Vec<u8>>> {
-            meta: rec.meta.clone(),
-            snapshot: Cursor::new(serde_json::to_vec(&data).map_err(ioe)?),
-        })
+    /// Give a record that has no stored bytes its bytes (startup only, see `open`).
+    fn ensure_snapshot_body(&self) -> io::Result<()> {
+        let rec = get_meta::<SnapshotRecord>(&self.db, "snapshot")?;
+        if rec.is_some() && meta_bytes(&self.db, SNAPSHOT_BODY)?.is_none() {
+            self.build()?;
+        }
+        Ok(())
     }
+
+    /// Cut this member's history to `cut` in steps of at most a window (design 8). Each step is one
+    /// store transaction, so a crash between steps resumes from the scan point. Never clamps: the
+    /// caller checked `cut <= head + 1`, and a step that moves nothing is an error, not a hang.
+    fn compact_to(&self, cut: u64) -> io::Result<()> {
+        if cut == 0 {
+            return Ok(());
+        }
+        let Some(k) = self.compactor.as_ref() else {
+            return Err(ioe(
+                "this member has no compactor, so it cannot install a format 3 snapshot",
+            ));
+        };
+        loop {
+            let s = k.compacted_scanned()?;
+            if s >= cut {
+                return Ok(());
+            }
+            k.compact((s + COMPACT_WINDOW).min(cut))?;
+            if k.compacted_scanned()? <= s {
+                return Err(ioe(format!(
+                    "install step made no progress at scanned {s}, cut {cut}"
+                )));
+            }
+        }
+    }
+}
+
+/// A META value as bytes, without decoding it.
+fn meta_bytes(db: &Database, key: &str) -> io::Result<Option<Vec<u8>>> {
+    let tx = db.begin_read().map_err(ioe)?;
+    let t = match tx.open_table(META) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(e) => return Err(ioe(e)),
+    };
+    Ok(t.get(key).map_err(ioe)?.map(|v| v.value().to_vec()))
 }
 
 async fn blocking<T: Send + 'static>(
@@ -445,27 +599,65 @@ impl StateMachine {
         meta: SnapshotMetaOf<TypeConfig>,
         snapshot: Cursor<Vec<u8>>,
     ) -> io::Result<()> {
-        let data: SnapshotData = serde_json::from_slice(snapshot.get_ref()).map_err(ioe)?;
-        check_format(data.format)?;
-        let data_revoked = data.revoked.clone();
+        let data = decode(snapshot.get_ref())?;
         let have = head(&self.dir)?;
         if have > data.head {
             return Err(ioe("snapshot is older than this member's directory"));
         }
+        let scanned = self.scanned()?;
+        if data.format < 3 && scanned > 0 {
+            // A format 1 or 2 snapshot carries no cut, so it cannot describe a compacted member.
+            return Err(ioe(format!(
+                "refusing a format {} snapshot: this member's history was compacted up to {scanned}; \
+                 the snapshot must be format 3",
+                data.format
+            )));
+        }
+        let cut = data.compacted_before;
+        if data.format == 3 {
+            if cut == 0 || cut > data.head + 1 {
+                return Err(ioe(format!(
+                    "format 3 snapshot with cut {cut} for head {} is not one this member accepts",
+                    data.head
+                )));
+            }
+            if scanned > cut {
+                return Err(ioe(format!(
+                    "snapshot's cut {cut} is behind this member's scan point {scanned}"
+                )));
+            }
+            // Rows at or above the cut run contiguously from it to the head (rows below it may
+            // have gaps). The head row is always kept, so the last row is the head.
+            let tail: Vec<u64> = data
+                .events
+                .iter()
+                .filter(|e| e.seq >= cut)
+                .map(|e| e.seq)
+                .collect();
+            if tail != (cut..=data.head).collect::<Vec<_>>()
+                || data.events.last().map_or(0, |e| e.seq) != data.head
+            {
+                return Err(ioe(format!(
+                    "snapshot's events do not match its cut {cut} and head {}",
+                    data.head
+                )));
+            }
+        }
+        let data_revoked = data.revoked.clone();
         let events: Vec<DirectoryEvent> =
             data.events.into_iter().filter(|e| e.seq > have).collect();
-        // Only a snapshot that brings this member exactly to its stated head counts: contiguous
-        // events from the next one to `data.head` (none when this member is already there), so
-        // the finished install and a restart's `recover` agree on what complete means. A live
-        // cluster's log has no gaps: compaction and seeding from a compacted store are refused
-        // on members.
-        let contiguous = events.iter().zip(have + 1..).all(|(e, want)| e.seq == want);
-        let ends = events.last().map_or(have, |e| e.seq);
-        if !contiguous || ends != data.head {
-            return Err(ioe(format!(
-                "snapshot doesn't continue this member's directory (head {have}) to its head {}",
-                data.head
-            )));
+        if data.format < 3 {
+            // Only a snapshot that brings this member exactly to its stated head counts: contiguous
+            // events from the next one to `data.head` (none when this member is already there), so
+            // the finished install and a restart's `recover` agree on what complete means.
+            let contiguous = events.iter().zip(have + 1..).all(|(e, want)| e.seq == want);
+            let ends = events.last().map_or(have, |e| e.seq);
+            if !contiguous || ends != data.head {
+                return Err(ioe(format!(
+                    "snapshot doesn't continue this member's directory (head {have}) to its head {}",
+                    data.head
+                )));
+            }
         }
         let target_head = data.head;
         put_meta(
@@ -476,6 +668,7 @@ impl StateMachine {
                 from_head: have,
                 target_head,
                 revoked: data_revoked.clone(),
+                compacted_before: cut,
             },
         )?;
         // All or nothing (talaan-core `replicate_batch`, with an atomic store): a member that
@@ -501,16 +694,20 @@ impl StateMachine {
                 "snapshot install left the directory at head {now}, expected {target_head}"
             )));
         }
-        self.finish_install(&meta, now, data_revoked)
+        self.compact_to(cut)?;
+        self.finish_install(&meta, now, data_revoked, cut, Some(snapshot.into_inner()))
     }
 
-    /// Record an installed snapshot (`Applied`, the snapshot record) and drop the marker, in one
-    /// write: a member that stops here finds either the marker or the finished install.
+    /// Record an installed snapshot (`Applied`, the snapshot record and its bytes) and drop the
+    /// marker, in one write: a member that stops here finds either the marker or the finished install.
+    /// `body` None (a restart finishing an install): the bytes are rebuilt from the state at open.
     fn finish_install(
         &self,
         meta: &SnapshotMetaOf<TypeConfig>,
         now: u64,
         revoked: BTreeSet<u64>,
+        compacted_before: u64,
+        body: Option<Vec<u8>>,
     ) -> io::Result<()> {
         let a = Applied {
             log_id: meta.last_log_id,
@@ -522,6 +719,7 @@ impl StateMachine {
             meta: meta.clone(),
             head: now,
             revoked: revoked.clone(),
+            compacted_before,
         };
         let tx = self.db.begin_write().map_err(ioe)?;
         {
@@ -533,6 +731,10 @@ impl StateMachine {
                 serde_json::to_vec(&rec).map_err(ioe)?.as_slice(),
             )
             .map_err(ioe)?;
+            match &body {
+                Some(b) => t.insert(SNAPSHOT_BODY, b.as_slice()).map_err(ioe)?,
+                None => t.remove(SNAPSHOT_BODY).map_err(ioe)?,
+            };
             t.remove("installing").map_err(ioe)?;
         }
         tx.commit().map_err(ioe)?;
@@ -549,19 +751,41 @@ impl StateMachine {
         tx.commit().map_err(ioe)
     }
 
+    /// A snapshot of the state at `Applied`, stored with its record. `Applied` is read before the
+    /// scan point. The store can be one Compact ahead of `Applied` (the store commits first), so the
+    /// snapshot may hold a newer cut than its log id: a follower that installs it then applies that
+    /// Compact entry again, which is a no-op. The reverse pairing (an older cut under a newer log
+    /// id) cannot happen. A cut that lands during the pages restarts the build. Only storage errors
+    /// are returned.
     fn build(&self) -> io::Result<SnapshotOf<TypeConfig, Cursor<Vec<u8>>>> {
+        loop {
+            if let Some(snap) = self.build_once()? {
+                return Ok(snap);
+            }
+        }
+    }
+
+    fn build_once(&self) -> io::Result<Option<SnapshotOf<TypeConfig, Cursor<Vec<u8>>>>> {
         let a: Applied = get_meta(&self.db, "applied")?.unwrap_or_default();
-        let rec = SnapshotRecord {
-            meta: SnapshotMetaOf::<TypeConfig> {
-                last_log_id: a.log_id,
-                last_membership: a.membership,
-            },
-            head: a.head,
-            revoked: a.revoked.clone(),
+        let scanned = self.scanned()?;
+        let Some(events) = self.kept_upto(a.head, scanned)? else {
+            return Ok(None);
         };
-        let snap = self.snapshot_of(&rec)?;
-        // Builds run beside installs: never replace a newer snapshot record (one a concurrent
-        // `finish_install` just wrote) with this older one. Read and write in one transaction.
+        let format = snapshot_format(!a.revoked.is_empty(), scanned > 0);
+        let cut = if format == 3 { scanned } else { 0 };
+        let body = encode(a.head, format, cut, &a.revoked, events)?;
+        let meta = SnapshotMetaOf::<TypeConfig> {
+            last_log_id: a.log_id,
+            last_membership: a.membership,
+        };
+        let rec = SnapshotRecord {
+            meta: meta.clone(),
+            head: a.head,
+            revoked: a.revoked,
+            compacted_before: cut,
+        };
+        // Builds run beside installs: never replace a newer record with this older one. Read and
+        // write in one transaction, and compare log ids (the head does not move on a Compact).
         let tx = self.db.begin_write().map_err(ioe)?;
         {
             let mut t = tx.open_table(META).map_err(ioe)?;
@@ -569,17 +793,24 @@ impl StateMachine {
                 .get("snapshot")
                 .map_err(ioe)?
                 .and_then(|v| serde_json::from_slice::<SnapshotRecord>(v.value()).ok())
-                .is_some_and(|cur| cur.head > rec.head);
+                .is_some_and(|cur| {
+                    cur.meta.last_log_id.map(|l| l.index())
+                        > rec.meta.last_log_id.map(|l| l.index())
+                });
             if !newer {
                 t.insert(
                     "snapshot",
                     serde_json::to_vec(&rec).map_err(ioe)?.as_slice(),
                 )
                 .map_err(ioe)?;
+                t.insert(SNAPSHOT_BODY, body.as_slice()).map_err(ioe)?;
             }
         }
         tx.commit().map_err(ioe)?;
-        Ok(snap)
+        Ok(Some(SnapshotOf::<TypeConfig, Cursor<Vec<u8>>> {
+            meta,
+            snapshot: Cursor::new(body),
+        }))
     }
 }
 
@@ -615,6 +846,23 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                     revoked = Some(r.revoke);
                     vec![]
                 }
+                EntryPayload::Normal(Entry::Compact(c)) => {
+                    // Idempotent (the store makes a repeat a no-op), and the store commits before the
+                    // Applied write below: a crash in between replays this entry. Without a
+                    // compactor the entry is logged, not applied, so this member's kept history
+                    // differs from the leader's: every member that takes part needs `with_compactor`.
+                    match self.compactor.clone() {
+                        Some(k) => {
+                            let before = c.compact.before;
+                            off(move || k.compact(before).map(|_| ())).await?;
+                        }
+                        None => tracing::error!(
+                            index = log_id.index(),
+                            "a compaction entry was not applied: this member has no compactor"
+                        ),
+                    }
+                    vec![]
+                }
                 EntryPayload::Membership(m) => {
                     a.membership = StoredMembershipOf::<TypeConfig>::new(Some(log_id), m);
                     vec![]
@@ -643,13 +891,18 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         // A forced build (a follower needs a snapshot now) always runs. A policy build waits when a
         // Revoke is in the snapshot and a member may be too old to read format 2 (design 2.11).
         if !force {
-            let db = self.db.clone();
-            let a: Applied =
-                match off(move || Ok(get_meta(&db, "applied")?.unwrap_or_default())).await {
-                    Ok(a) => a,
-                    Err(_) => return None,
-                };
-            if !a.revoked.is_empty()
+            let me = self.clone();
+            let read = off(move || {
+                let a: Applied = get_meta(&me.db, "applied")?.unwrap_or_default();
+                Ok((a, me.scanned()?))
+            })
+            .await;
+            let (a, scanned) = match read {
+                Ok(read) => read,
+                Err(_) => return None,
+            };
+            // A format 2 or 3 snapshot needs every member to read it (design 5, minimal format).
+            if (!a.revoked.is_empty() || scanned > 0)
                 && !self
                     .access
                     .release_ok(a.membership.membership().nodes().map(|(id, _)| *id))
@@ -676,16 +929,26 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         off(move || me.install(meta, snapshot)).await
     }
 
+    /// Serves the stored bytes of the newest snapshot: they are complete, so they do not depend on
+    /// the directory after they were made. None only when no snapshot was ever made (startup; a
+    /// purged log always has one). Never builds, except for a record whose bytes are missing, which
+    /// `open` already repairs.
     async fn get_current_snapshot(
         &mut self,
     ) -> Result<Option<SnapshotOf<TypeConfig, Self::SnapshotData>>, io::Error> {
         let me = self.clone();
-        off(
-            move || match get_meta::<SnapshotRecord>(&me.db, "snapshot")? {
-                Some(rec) => Ok(Some(me.snapshot_of(&rec)?)),
-                None => Ok(None),
-            },
-        )
+        off(move || {
+            let Some(rec) = get_meta::<SnapshotRecord>(&me.db, "snapshot")? else {
+                return Ok(None);
+            };
+            let Some(body) = meta_bytes(&me.db, SNAPSHOT_BODY)? else {
+                return Ok(Some(me.build()?));
+            };
+            Ok(Some(SnapshotOf::<TypeConfig, Cursor<Vec<u8>>> {
+                meta: rec.meta,
+                snapshot: Cursor::new(body),
+            }))
+        })
         .await
     }
 }
@@ -754,6 +1017,7 @@ mod install_tests {
             d.clone(),
             1,
             Arc::new(Access::new(1)),
+            None,
         )
         .unwrap();
         let (head, evs) = snapshot();
@@ -771,6 +1035,7 @@ mod install_tests {
             d.clone(),
             1,
             Arc::new(Access::new(1)),
+            None,
         )
         .expect("restarts");
         assert!(marker(&sm).is_none());
@@ -790,6 +1055,7 @@ mod install_tests {
             d.clone(),
             1,
             Arc::new(Access::new(1)),
+            None,
         )
         .unwrap();
         let (head, evs) = snapshot();
@@ -805,6 +1071,7 @@ mod install_tests {
             d.clone(),
             1,
             Arc::new(Access::new(1)),
+            None,
         );
         if d.store().head().unwrap() == 0 {
             // An atomic store (`import_batch` in one transaction): nothing went in, so the
@@ -835,6 +1102,7 @@ mod install_tests {
                     meta: SnapshotMetaOf::<TypeConfig>::default(),
                     from_head: from,
                     target_head: target,
+                    compacted_before: 0,
                 },
             )
             .unwrap()
@@ -848,6 +1116,7 @@ mod install_tests {
             d.clone(),
             1,
             Arc::new(Access::new(1)),
+            None,
         )
         .unwrap();
         mark(&sm, 0, head);
@@ -857,6 +1126,7 @@ mod install_tests {
             d.clone(),
             1,
             Arc::new(Access::new(1)),
+            None,
         )
         .expect("starts");
         assert!(marker(&sm).is_none(), "forgotten");
@@ -870,6 +1140,7 @@ mod install_tests {
             d.clone(),
             1,
             Arc::new(Access::new(1)),
+            None,
         )
         .unwrap();
         mark(&sm, 0, head);
@@ -880,6 +1151,7 @@ mod install_tests {
             d.clone(),
             1,
             Arc::new(Access::new(1)),
+            None,
         )
         .err()
         .expect("refuses");
@@ -897,6 +1169,7 @@ mod install_tests {
             d.clone(),
             1,
             Arc::new(Access::new(1)),
+            None,
         )
         .unwrap();
         mark(&sm, 0, 0);
@@ -906,6 +1179,7 @@ mod install_tests {
             d.clone(),
             1,
             Arc::new(Access::new(1)),
+            None,
         )
         .expect("starts");
         assert!(marker(&sm).is_none());
@@ -927,6 +1201,7 @@ mod install_tests {
                 d.clone(),
                 1,
                 Arc::new(Access::new(1)),
+                None,
             )
             .unwrap();
             let e = sm
@@ -948,6 +1223,7 @@ mod install_tests {
             d.clone(),
             1,
             Arc::new(Access::new(1)),
+            None,
         )
         .unwrap();
         let (head, evs) = snapshot();
@@ -964,7 +1240,7 @@ mod golden {
     //! Bytes a 0.7.1 member wrote, captured from the v0.6.0 tag with openraft 0.10.2 (see
     //! testdata/v0.6.0/README.md). Rev 5 must read them and write the same bytes for the same content.
     use super::*;
-    use crate::Revoke;
+    use crate::{Compact, Revoke};
     use openraft::alias::EntryOf;
 
     openraft::declare_raft_types!(
@@ -1036,6 +1312,61 @@ mod golden {
     }
 
     #[test]
+    fn compact_entry_bytes_are_refused_by_the_071_payload_type() {
+        let compact = br#"{"log_id":{"leader_id":1,"index":9},"payload":{"Normal":{"compact":{"before":7}}}}"#;
+        let e = EntryOf::<TypeConfig> {
+            log_id: serde_json::from_slice::<EntryOf<TypeConfig>>(compact)
+                .unwrap()
+                .log_id,
+            payload: EntryPayload::Normal(Entry::Compact(Compact::before(7))),
+        };
+        assert_eq!(serde_json::to_vec(&e).unwrap(), compact);
+        // Neither a Revoke nor a Batch reader takes it: the object is an error for a 0.7.1 member.
+        assert!(serde_json::from_slice::<OldEntry>(compact).is_err());
+        let back = serde_json::from_slice::<EntryOf<TypeConfig>>(compact).unwrap();
+        assert!(matches!(
+            back.payload,
+            EntryPayload::Normal(Entry::Compact(_))
+        ));
+    }
+
+    /// The 0.7.1 snapshot body, copied from the v0.6.0 tag (`SnapshotData { head, events }`, no
+    /// `deny_unknown_fields`). A format 3 body must not read as it.
+    #[derive(Deserialize)]
+    struct OldSnapshotData {
+        #[allow(dead_code)]
+        head: u64,
+        #[allow(dead_code)]
+        events: Vec<DirectoryEvent>,
+    }
+
+    #[test]
+    fn format_three_is_refused_by_the_071_reader() {
+        let body = encode(7, 3, 2, &BTreeSet::from([7]), vec![]).unwrap();
+        let text = String::from_utf8(body.clone()).unwrap();
+        assert!(
+            text.contains(r#""format":3"#) && text.contains(r#""compacted_before":2"#),
+            "{text}"
+        );
+        assert!(
+            serde_json::from_slice::<OldSnapshotData>(&body).is_err(),
+            "a 0.7.1 member must refuse a format 3 body: {text}"
+        );
+    }
+
+    #[test]
+    fn the_writer_reproduces_the_071_snapshot_bytes_at_format_one() {
+        let bytes = include_bytes!("../testdata/v0.6.0/snapshot_data_v071.json");
+        let d: SnapshotData = serde_json::from_slice(bytes).unwrap();
+        let format = snapshot_format(!d.revoked.is_empty(), false);
+        assert_eq!(format, 1);
+        assert_eq!(
+            encode(d.head, format, 0, &d.revoked, d.events).unwrap(),
+            bytes
+        );
+    }
+
+    #[test]
     fn golden_snapshot_is_format_one_and_reencodes_to_the_same_bytes() {
         let bytes = include_bytes!("../testdata/v0.6.0/snapshot_data_v071.json");
         let data: SnapshotData = serde_json::from_slice(bytes).unwrap();
@@ -1057,7 +1388,7 @@ mod golden {
         let back: SnapshotData = serde_json::from_str(&json).unwrap();
         assert_eq!((back.format, back.revoked), (2, BTreeSet::from([7])));
         assert!(check_format(1).is_ok() && check_format(2).is_ok());
-        assert!(check_format(3).is_err() && check_format(0).is_err());
+        assert!(check_format(3).is_ok() && check_format(4).is_err() && check_format(0).is_err());
     }
 
     #[test]
@@ -1107,7 +1438,7 @@ mod gate_tests {
         );
         let access = Arc::new(Access::new(1));
         access.set_release("0.7.0", "0.7.0");
-        let (_log, mut sm) = open(&t.path().join("raft.redb"), d, 1, access.clone()).unwrap();
+        let (_log, mut sm) = open(&t.path().join("raft.redb"), d, 1, access.clone(), None).unwrap();
 
         // Committed state: members 1 and 2, and a Revoke of 7 applied.
         let membership = StoredMembershipOf::<TypeConfig>::new(
@@ -1134,5 +1465,457 @@ mod gate_tests {
         // Once member 2 is known to be new enough, the policy build runs.
         access.observe_release(2, Some("0.7.0".into()));
         assert!(sm.try_create_snapshot_builder(false).await.is_some());
+    }
+}
+
+#[cfg(test)]
+mod cut_tests {
+    //! A leader's cut and its format-3 snapshot, what a member does with one, and what serving
+    //! returns. The store does the compaction (talaan-store-redb `compact`); these tests check what
+    //! Raft carries around it.
+    use super::*;
+    use crate::Member;
+    use openraft::Membership;
+    use std::collections::BTreeMap;
+    use talaan_core::{Entry, EntryStore, EventKind, PendingEvent};
+    use talaan_store_redb::RedbStore;
+
+    /// The store as the compactor a caller wires in.
+    struct Cut(Arc<RedbStore>);
+
+    impl Compactor for Cut {
+        fn compact(&self, before: u64) -> io::Result<u64> {
+            self.0.compact(before).map_err(ioe)
+        }
+        fn compacted_scanned(&self) -> io::Result<u64> {
+            self.0.compacted_scanned().map_err(ioe)
+        }
+    }
+
+    /// A compactor whose scan point never moves: the case a step must refuse, not loop on.
+    struct Stuck;
+
+    impl Compactor for Stuck {
+        fn compact(&self, _: u64) -> io::Result<u64> {
+            Ok(0)
+        }
+        fn compacted_scanned(&self) -> io::Result<u64> {
+            Ok(0)
+        }
+    }
+
+    /// A valid history over five DNs: adds, modifies and deletes, so the kept set is not trivial.
+    fn history(n: usize) -> Vec<PendingEvent> {
+        let mut live = [false; 5];
+        (0..n)
+            .map(|i| {
+                let t = i % 5;
+                let dn = format!("uid=u{t},dc=x");
+                let kind = if !live[t] {
+                    live[t] = true;
+                    EventKind::Added
+                } else if i % 7 == 6 {
+                    live[t] = false;
+                    EventKind::Deleted
+                } else {
+                    EventKind::Modified
+                };
+                let mail = format!("m{}", i % 3);
+                PendingEvent {
+                    at_ms: 1_000 + i as u64,
+                    actor: "cn=admin".into(),
+                    dn: dn.clone(),
+                    kind,
+                    entry: (kind != EventKind::Deleted).then(|| {
+                        Entry::new(dn.clone())
+                            .with("mail", &[mail.as_str()])
+                            .with("objectClass", &["person"])
+                    }),
+                    from: None,
+                }
+            })
+            .collect()
+    }
+
+    /// A member in `root`: its store, and its state machine over that store with `compactor`.
+    fn open_member(
+        root: &Path,
+        store: &Arc<RedbStore>,
+        compactor: Option<Arc<dyn Compactor>>,
+        access: Arc<Access>,
+    ) -> StateMachine {
+        let dir =
+            Arc::new(Directory::new(store.clone(), vec![], "dc=x", "cn=admin,dc=x", "pw").unwrap());
+        let (_, sm) = open(&root.join("raft.redb"), dir, 1, access, compactor).unwrap();
+        sm
+    }
+
+    /// An empty member in a new directory: its store and state machine (with a compactor).
+    fn fresh(root: &Path) -> (Arc<RedbStore>, StateMachine) {
+        std::fs::create_dir_all(root).unwrap();
+        let store = Arc::new(RedbStore::open(&root.join("talaan.redb")).unwrap());
+        let sm = open_member(
+            root,
+            &store,
+            Some(Arc::new(Cut(store.clone()))),
+            Arc::new(Access::new(1)),
+        );
+        (store, sm)
+    }
+
+    /// Record `head` as this member's applied position (what a Raft apply would have written).
+    fn set_applied(sm: &StateMachine, head: u64) {
+        put_meta(
+            &sm.db,
+            "applied",
+            &Applied {
+                log_id: None,
+                membership: Default::default(),
+                head,
+                revoked: BTreeSet::new(),
+            },
+        )
+        .unwrap();
+    }
+
+    fn body_of(sm: &StateMachine) -> Vec<u8> {
+        meta_bytes(&sm.db, SNAPSHOT_BODY).unwrap().unwrap()
+    }
+
+    /// The events a store holds, as a comparable value.
+    fn kept(s: &RedbStore) -> Vec<DirectoryEvent> {
+        s.events_after(0, usize::MAX).unwrap()
+    }
+
+    #[test]
+    fn a_format_three_install_matches_the_leader() {
+        let evs = history(40);
+        let head = evs.len() as u64;
+        for cut in [1, 6, 17, head, head + 1] {
+            for have in [0, 9, head] {
+                let t = tempfile::tempdir().unwrap();
+                // The leader: the whole history, compacted to the cut, and a snapshot of it.
+                let (ls, lsm) = fresh(&t.path().join("leader"));
+                ls.commit_batch(evs.clone()).unwrap();
+                set_applied(&lsm, head);
+                let full = kept(&ls);
+                ls.compact(cut).unwrap();
+                let snap = lsm.build().unwrap();
+                let bytes = snap.snapshot.get_ref().clone();
+                let d = decode(&bytes).unwrap();
+                assert_eq!(d.format, 3, "cut {cut}");
+                assert_eq!(d.compacted_before, cut.min(head + 1), "cut {cut}");
+
+                // A follower that already has the history up to `have`, then installs the snapshot.
+                let (fs, fsm) = fresh(&t.path().join("follower"));
+                if have > 0 {
+                    fs.import_batch(&full[..have as usize]).unwrap();
+                    set_applied(&fsm, have);
+                }
+                fsm.install(
+                    SnapshotMetaOf::<TypeConfig>::default(),
+                    Cursor::new(bytes.clone()),
+                )
+                .unwrap_or_else(|e| panic!("cut {cut}, have {have}: {e}"));
+
+                let what = format!("cut {cut}, have {have}");
+                assert_eq!(kept(&fs), kept(&ls), "{what}: the same kept rows");
+                assert_eq!(
+                    fs.compacted_scanned().unwrap(),
+                    ls.compacted_scanned().unwrap(),
+                    "{what}"
+                );
+                assert_eq!(
+                    fs.compacted_before().unwrap(),
+                    ls.compacted_before().unwrap(),
+                    "{what}"
+                );
+                for s in cut.min(head).max(1)..=head {
+                    assert_eq!(
+                        fs.entries_at(s).unwrap(),
+                        ls.entries_at(s).unwrap(),
+                        "{what}: entries_at({s})"
+                    );
+                }
+                assert!(
+                    meta_bytes(&fsm.db, "installing").unwrap().is_none(),
+                    "{what}: no marker"
+                );
+                assert_eq!(
+                    body_of(&fsm),
+                    bytes,
+                    "{what}: the installed bytes are stored"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_member_refuses_a_snapshot_its_state_cannot_take() {
+        let evs = history(30);
+        let head = evs.len() as u64;
+        let t = tempfile::tempdir().unwrap();
+        let (ls, lsm) = fresh(&t.path().join("leader"));
+        ls.commit_batch(evs).unwrap();
+        set_applied(&lsm, head);
+        let events = kept(&ls);
+        let refused = |sm: &StateMachine, bytes: Vec<u8>, why: &str| {
+            let e = sm
+                .install(SnapshotMetaOf::<TypeConfig>::default(), Cursor::new(bytes))
+                .expect_err(why)
+                .to_string();
+            assert!(e.contains(why), "{e}");
+            assert!(
+                meta_bytes(&sm.db, "installing").unwrap().is_none(),
+                "no marker left: {why}"
+            );
+        };
+
+        // A compacted member cannot take a format 1 snapshot (it has no cut to describe).
+        let (fs, fsm) = fresh(&t.path().join("compacted"));
+        fs.import_batch(&events).unwrap();
+        set_applied(&fsm, head);
+        fs.compact(5).unwrap();
+        let f1 = encode(head, 1, 0, &BTreeSet::new(), events.clone()).unwrap();
+        refused(&fsm, f1, "refusing a format 1 snapshot");
+
+        // A cut of 0, or a cut past head + 1, is not a format 3 snapshot this member accepts.
+        let (_, zero) = fresh(&t.path().join("zero"));
+        let c0 = encode(head, 3, 0, &BTreeSet::new(), events.clone()).unwrap();
+        refused(&zero, c0, "is not one this member accepts");
+        let (_, far) = fresh(&t.path().join("far"));
+        let past = encode(head, 3, head + 2, &BTreeSet::new(), events.clone()).unwrap();
+        refused(&far, past, "is not one this member accepts");
+
+        // A member already past the cut refuses it.
+        let (ahead_store, ahead_sm) = fresh(&t.path().join("ahead2"));
+        ahead_store.import_batch(&events).unwrap();
+        set_applied(&ahead_sm, head);
+        ahead_store.compact(12).unwrap();
+        let behind = encode(head, 3, 6, &BTreeSet::new(), events.clone()).unwrap();
+        refused(&ahead_sm, behind, "is behind this member's scan point");
+
+        // The events must be the cut's kept rows: a row at or above the cut missing is refused.
+        let (_, gap) = fresh(&t.path().join("gap"));
+        let mut short = events.clone();
+        short.retain(|e| e.seq != head);
+        let torn = encode(head, 3, 3, &BTreeSet::new(), short).unwrap();
+        refused(&gap, torn, "do not match its cut");
+    }
+
+    #[test]
+    fn a_step_that_moves_nothing_is_an_error_not_a_hang() {
+        let evs = history(20);
+        let head = evs.len() as u64;
+        let t = tempfile::tempdir().unwrap();
+        let (ls, lsm) = fresh(&t.path().join("leader"));
+        ls.commit_batch(evs).unwrap();
+        set_applied(&lsm, head);
+        ls.compact(5).unwrap();
+        let bytes = lsm.build().unwrap().snapshot.get_ref().clone();
+
+        let root = t.path().join("stuck");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Arc::new(RedbStore::open(&root.join("talaan.redb")).unwrap());
+        let sm = open_member(
+            &root,
+            &store,
+            Some(Arc::new(Stuck)),
+            Arc::new(Access::new(1)),
+        );
+        let e = sm
+            .install(SnapshotMetaOf::<TypeConfig>::default(), Cursor::new(bytes))
+            .expect_err("a store that never advances must fail the install")
+            .to_string();
+        assert!(e.contains("made no progress"), "{e}");
+    }
+
+    #[test]
+    fn serving_returns_the_stored_bytes_until_the_next_build() {
+        let evs = history(30);
+        let head = evs.len() as u64;
+        let t = tempfile::tempdir().unwrap();
+        let (ls, lsm) = fresh(&t.path().join("leader"));
+        ls.commit_batch(evs).unwrap();
+        set_applied(&lsm, head);
+        let before_cut = lsm.build().unwrap().snapshot.get_ref().clone();
+        assert_eq!(
+            decode(&before_cut).unwrap().format,
+            1,
+            "nothing compacted yet"
+        );
+
+        ls.compact(10).unwrap();
+        // The directory changed; the served snapshot is still the stored one, byte for byte.
+        assert_eq!(body_of(&lsm), before_cut, "serving never rebuilds");
+
+        let after_cut = lsm.build().unwrap().snapshot.get_ref().clone();
+        let d = decode(&after_cut).unwrap();
+        assert_eq!((d.format, d.compacted_before), (3, 10));
+        assert_eq!(
+            body_of(&lsm),
+            after_cut,
+            "the next build replaces the stored bytes"
+        );
+    }
+
+    #[test]
+    fn without_a_compactor_a_build_still_carries_the_cut() {
+        let evs = history(25);
+        let head = evs.len() as u64;
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("bare");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Arc::new(RedbStore::open(&root.join("talaan.redb")).unwrap());
+        let sm = open_member(&root, &store, None, Arc::new(Access::new(1)));
+        store.commit_batch(evs).unwrap();
+        set_applied(&sm, head);
+        store.compact(10).unwrap();
+        // The store's boundary is the cut: the build must not write a format 1 body over it.
+        let d = decode(&sm.build().unwrap().snapshot.get_ref().clone()).unwrap();
+        assert_eq!((d.format, d.compacted_before), (3, 10));
+    }
+
+    #[test]
+    fn a_record_without_bytes_is_built_again_at_open() {
+        let evs = history(12);
+        let head = evs.len() as u64;
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("leader");
+        let (ls, lsm) = fresh(&root);
+        ls.commit_batch(evs).unwrap();
+        set_applied(&lsm, head);
+        lsm.build().unwrap();
+        // A record from before the bytes were stored: the record without its body.
+        let tx = lsm.db.begin_write().unwrap();
+        tx.open_table(META).unwrap().remove(SNAPSHOT_BODY).unwrap();
+        tx.commit().unwrap();
+        assert!(meta_bytes(&lsm.db, SNAPSHOT_BODY).unwrap().is_none());
+        drop(lsm);
+
+        let reopened = open_member(
+            &root,
+            &ls,
+            Some(Arc::new(Cut(ls.clone()))),
+            Arc::new(Access::new(1)),
+        );
+        assert!(
+            meta_bytes(&reopened.db, SNAPSHOT_BODY).unwrap().is_some(),
+            "rebuilt at open"
+        );
+        assert_eq!(decode(&body_of(&reopened)).unwrap().head, head);
+    }
+
+    #[test]
+    fn a_restart_finishes_a_format_three_install_with_its_steps() {
+        let evs = history(30);
+        let head = evs.len() as u64;
+        let t = tempfile::tempdir().unwrap();
+        let (ls, lsm) = fresh(&t.path().join("leader"));
+        ls.commit_batch(evs).unwrap();
+        set_applied(&lsm, head);
+        ls.compact(12).unwrap();
+        let leader_kept = kept(&ls);
+
+        // The member stopped after its import and before the steps: the marker says what is left.
+        let root = t.path().join("follower");
+        let (fs, fsm) = fresh(&root);
+        fs.import_batch(&leader_kept).unwrap();
+        put_meta(
+            &fsm.db,
+            "installing",
+            &Installing {
+                meta: SnapshotMetaOf::<TypeConfig>::default(),
+                from_head: 0,
+                target_head: head,
+                revoked: BTreeSet::new(),
+                compacted_before: 12,
+            },
+        )
+        .unwrap();
+        drop(fsm);
+
+        let reopened = open_member(
+            &root,
+            &fs,
+            Some(Arc::new(Cut(fs.clone()))),
+            Arc::new(Access::new(1)),
+        );
+        assert!(
+            meta_bytes(&reopened.db, "installing").unwrap().is_none(),
+            "finished"
+        );
+        assert_eq!(fs.compacted_scanned().unwrap(), 12, "the steps ran");
+        assert_eq!(kept(&fs), leader_kept);
+        let a: Applied = get_meta(&reopened.db, "applied").unwrap().unwrap();
+        assert_eq!(a.head, head);
+        assert_eq!(decode(&body_of(&reopened)).unwrap().format, 3);
+    }
+
+    #[test]
+    fn the_snapshot_format_is_the_lowest_the_state_needs() {
+        for (revoked, compacted, want) in [
+            (false, false, 1),
+            (true, false, 2),
+            (false, true, 3),
+            (true, true, 3),
+        ] {
+            assert_eq!(
+                snapshot_format(revoked, compacted),
+                want,
+                "revoked {revoked}, compacted {compacted}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_format_three_build_waits_for_the_gate_too() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("gate");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Arc::new(RedbStore::open(&root.join("talaan.redb")).unwrap());
+        let access = Arc::new(Access::new(1));
+        access.set_release("0.8.0", "0.8.0");
+        let sm = open_member(
+            &root,
+            &store,
+            Some(Arc::new(Cut(store.clone()))),
+            access.clone(),
+        );
+        store.commit_batch(history(8)).unwrap();
+        store.compact(4).unwrap();
+        let membership = StoredMembershipOf::<TypeConfig>::new(
+            None,
+            Membership::new(
+                vec![BTreeSet::from([1])],
+                BTreeMap::from([(1, Member::default()), (2, Member::default())]),
+            )
+            .unwrap(),
+        );
+        put_meta(
+            &sm.db,
+            "applied",
+            &Applied {
+                log_id: None,
+                membership,
+                head: store.head().unwrap(),
+                revoked: BTreeSet::new(),
+            },
+        )
+        .unwrap();
+        let mut sm = sm;
+        assert!(
+            sm.try_create_snapshot_builder(false).await.is_none(),
+            "member 2 reports no release"
+        );
+        assert!(
+            sm.try_create_snapshot_builder(true).await.is_some(),
+            "a forced build runs"
+        );
+        access.observe_release(2, Some("0.8.0".into()));
+        assert!(
+            sm.try_create_snapshot_builder(false).await.is_some(),
+            "the gate passes"
+        );
     }
 }

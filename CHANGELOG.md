@@ -7,6 +7,21 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Cluster compaction in windows (0.8.0).** `Cluster::compact(before)` runs on the leader and cuts the
+  directory's history one window at a time: each window is one log entry, `{"compact":{"before":N}}`
+  (`Entry::Compact`), and no window moves the scan point more than `COMPACT_WINDOW` (1000) sequence numbers. The
+  leader picks the cut and writes it into the entry, so every member applies the same one. Each call returns
+  `CompactStep { scanned, done }`; call again until `done`. It is refused while a membership change is not
+  committed, and while the version gate does not pass. Every member that takes part needs a compactor:
+  `Cluster::with_compactor(Arc<dyn Compactor>)`, backed by the store the `Directory` uses.
+- **Snapshot format 3** carries the cut (`compacted_before`), the revoked set and the kept events under
+  `kept`. It has no `events` key, so a 0.7.1 member refuses it instead of installing it without its cut. A
+  writer uses the lowest format the state needs: format 3 once history was compacted, else 2, else 1.
+- A format 3 snapshot is built only through the version gate (as format 2 is), and a member installs it by
+  importing its rows and then compacting to the cut in steps of at most `COMPACT_WINDOW`. A member whose
+  history was compacted refuses a format 1 or 2 snapshot.
+- Snapshot bytes are stored with their record. Serving returns the stored bytes and never rebuilds them. A
+  record from an earlier version gets its bytes when the member opens.
 - **Removing a member is committed to the log.** A new
   log entry, `Entry::Revoke`, names a member id. Once it commits, every member refuses that id's Raft traffic
   (inbound on both HTTP routers and outbound sends), and `add_member` refuses to reuse the id. The entry is

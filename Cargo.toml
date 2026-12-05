@@ -13,7 +13,7 @@ exclude = ["tests/fixtures/**", "testdata/**"]
 keywords = ["ldap", "directory", "talaan", "raft", "cluster"]
 
 [dependencies]
-talaan-core = "0.4.19"
+talaan-core = { version = "0.4.19", git = "https://github.com/talaan-dev/talaan-core", tag = "v0.4.19" }
 openraft = { version = "0.10.1", default-features = false, features = ["tokio-rt", "serde", "type-alias"] }
 redb = "5.0.0"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -27,7 +27,7 @@ x509-parser = "0.18.1"
 tracing = "0.1.44"
 
 [dev-dependencies]
-talaan-store-redb = "0.4.3"
+talaan-store-redb = { git = "https://github.com/talaan-dev/talaan-store-redb", rev = "29e074e2af771f75c0a6cad2df639e356172d379" }
 tempfile = "3.27.0"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 openraft = { version = "0.10.1", default-features = false, features = ["tokio-rt", "serde", "type-alias"] }
