@@ -16,7 +16,7 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::State,
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     response::{IntoResponse, Response},
     routing::post,
 };
@@ -48,7 +48,17 @@ pub struct HttpForwarder {
 impl HttpForwarder {
     /// `ca_pem`: as for `HttpNetwork::with_ca` (https:// raft URLs verified against it only).
     pub fn new(cluster: Cluster, secret: String, ca_pem: Option<&[u8]>) -> Result<Self, String> {
-        let client = crate::http::client_builder(ca_pem)?
+        Self::with_identity(cluster, secret, ca_pem, None)
+    }
+
+    /// Like `new`, presenting `identity` (this member's certificate and key) to the leader when it asks.
+    pub fn with_identity(
+        cluster: Cluster,
+        secret: String,
+        ca_pem: Option<&[u8]>,
+        identity: Option<reqwest::Identity>,
+    ) -> Result<Self, String> {
+        let client = crate::http::client_builder_with_identity(ca_pem, identity)?
             .connect_timeout(Duration::from_secs(2))
             .pool_max_idle_per_host(0)
             .build()
@@ -162,15 +172,15 @@ impl Forwarder for HttpForwarder {
 
 struct Srv {
     dir: Arc<Directory>,
-    secret: String,
 }
 
 /// The largest forwarded write accepted by default (an entry with a large `jpegPhoto` fits).
 pub const FORWARD_BODY_LIMIT: usize = 4 * 1024 * 1024;
 
 /// The leader side: `POST /raft/forward`, to serve on the Raft listener next to `http::router`.
-/// The cluster secret is what makes the leader trust the follower's `who`; it is checked from the
-/// headers before the body is read. Writes up to [`FORWARD_BODY_LIMIT`].
+/// The follower's `who` is trusted because of the cluster credential, so the request is checked
+/// from its headers (and certificate, by `auth`) before the body is read. Writes up to
+/// [`FORWARD_BODY_LIMIT`].
 pub fn router(dir: Arc<Directory>, secret: String, access: Arc<Access>) -> Router {
     router_with_body_limit(dir, secret, FORWARD_BODY_LIMIT, access)
 }
@@ -182,24 +192,33 @@ pub fn router_with_body_limit(
     limit: usize,
     access: Arc<Access>,
 ) -> Router {
+    router_with_auth(dir, secret, limit, access, crate::http::Auth::Secret)
+}
+
+/// [`router_with_body_limit`] with the admission mode of `http::router_with_auth`.
+pub fn router_with_auth(
+    dir: Arc<Directory>,
+    secret: String,
+    limit: usize,
+    access: Arc<Access>,
+    auth: crate::http::Auth,
+) -> Router {
+    let gate = Arc::new(crate::http::Gate { secret, auth });
     Router::new()
         .route("/raft/forward", post(handle))
         .route_layer(axum::middleware::from_fn_with_state(
-            Arc::new(secret.clone()),
-            crate::http::require_bearer,
+            gate,
+            crate::http::require_auth,
         ))
         .route_layer(axum::middleware::from_fn_with_state(
             access,
             crate::access::refuse_revoked,
         ))
-        .with_state(Arc::new(Srv { dir, secret }))
+        .with_state(Arc::new(Srv { dir }))
         .layer(axum::extract::DefaultBodyLimit::max(limit))
 }
 
-async fn handle(State(s): State<Arc<Srv>>, h: HeaderMap, body: Bytes) -> Response {
-    if !crate::http::bearer_ok(&s.secret, &h) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+async fn handle(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
     let b: ForwardBody = match serde_json::from_slice(&body) {
         Ok(b) => b,
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),

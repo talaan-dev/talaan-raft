@@ -526,3 +526,485 @@ async fn a_pending_membership_change_blocks_the_revoke() {
     );
     pending.abort();
 }
+
+// ---- Client identity (certificate mode): outbound identity, the admission modes, the https-only check,
+// the capped release read, and the status fields. ----
+
+use talaan_raft::http::{AddMember, Auth, HttpNetwork};
+
+fn member_identity() -> reqwest::Identity {
+    reqwest::Identity::from_pem(&[fixture("member7.key"), fixture("member7.pem")].concat()).unwrap()
+}
+
+fn root_pem() -> Vec<u8> {
+    fixture("root.pem")
+}
+
+/// A reqwest client that trusts the test root and presents member 7 (the certificate mode client).
+fn member_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .tls_certs_only([reqwest::Certificate::from_pem(&root_pem()).unwrap()])
+        .identity(member_identity())
+        .build()
+        .unwrap()
+}
+
+/// A cluster member whose peers are reached over `https` with member 7's certificate.
+async fn certified_node(data: &Path, id: u64) -> (Arc<Directory>, TalaanRaft, Cluster) {
+    std::fs::create_dir_all(data).unwrap();
+    let store = talaan_store_redb::RedbStore::open(&data.join("talaan.redb")).unwrap();
+    let cluster = Cluster::new(id).with_release("0.7.0", "0.7.0");
+    let dir = Arc::new(
+        Directory::new(
+            Arc::new(store),
+            vec![],
+            SUFFIX,
+            "cn=admin,dc=example,dc=org",
+            "pw",
+        )
+        .unwrap()
+        .with_consensus(cluster.consensus()),
+    );
+    let root = root_pem();
+    let net = HttpNetwork::with_identity(
+        String::new(),
+        Some(root.as_slice()),
+        Some(member_identity()),
+    )
+    .unwrap();
+    let raft = cluster.start(dir.clone(), data, net).await.unwrap();
+    (dir, raft, cluster)
+}
+
+fn https_member(port: u16) -> Member {
+    Member {
+        raft_url: format!("https://localhost:{port}"),
+        ldap_url: format!("ldap://localhost:{port}"),
+        api_url: String::new(),
+    }
+}
+
+async fn wait_for_leader(raft: &TalaanRaft, id: u64) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while talaan_raft::status(raft).leader != Some(id) {
+        assert!(Instant::now() < deadline, "no leader {id} elected");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_members_replicate_over_tls_with_certificates_and_no_bearer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir1, raft1, c1) = certified_node(&tmp.path().join("n1"), 1).await;
+    let (dir2, raft2, c2) = certified_node(&tmp.path().join("n2"), 2).await;
+    let root = root_pem();
+
+    // Member 2 (the joiner): certificate mode only. It serves the forward route too.
+    let joiner_app = talaan_raft::http::router_with_auth(
+        raft2.clone(),
+        String::new(),
+        talaan_raft::http::DEFAULT_BODY_LIMIT,
+        c2.access(),
+        Auth::Certificate,
+        talaan_raft::release_client_with_identity(Some(root.as_slice()), Some(member_identity()))
+            .unwrap(),
+    )
+    .merge(talaan_raft::forward::router_with_auth(
+        dir2,
+        String::new(),
+        talaan_raft::forward::FORWARD_BODY_LIMIT,
+        c2.access(),
+        Auth::Certificate,
+    ));
+    let (addr2, _) = serve_tls(joiner_app, false).await;
+
+    // Member 1 (the leader): either credential. Its release client is the caller's: root + identity.
+    let leader_app = |release: reqwest::Client| {
+        talaan_raft::http::router_with_auth(
+            raft1.clone(),
+            SECRET.into(),
+            talaan_raft::http::DEFAULT_BODY_LIMIT,
+            c1.access(),
+            Auth::Either,
+            release,
+        )
+        .merge(talaan_raft::forward::router_with_auth(
+            dir1.clone(),
+            SECRET.into(),
+            talaan_raft::forward::FORWARD_BODY_LIMIT,
+            c1.access(),
+            Auth::Either,
+        ))
+    };
+    let supplied =
+        talaan_raft::release_client_with_identity(Some(root.as_slice()), Some(member_identity()))
+            .unwrap();
+    let (addr1, _) = serve_tls(leader_app(supplied), false).await;
+    // The same leader with the default client (system roots, no identity): the joiner cannot be read.
+    let (addr1_default, _) = serve_tls(
+        leader_app(talaan_raft::release_client(None).unwrap()),
+        false,
+    )
+    .await;
+
+    c1.form(BTreeMap::from([(1, https_member(addr1.port()))]))
+        .await
+        .unwrap();
+    wait_for_leader(&raft1, 1).await;
+
+    let add = AddMember {
+        id: 2,
+        member: https_member(addr2.port()),
+        voter: true,
+    };
+    let client = member_client();
+    // Control: with the default client the leader cannot read the joiner's release, so it refuses.
+    let refused = client
+        .post(format!(
+            "https://localhost:{}/raft/members",
+            addr1_default.port()
+        ))
+        .bearer_auth(SECRET)
+        .json(&add)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), 422);
+    assert!(refused.text().await.unwrap().contains("no release"));
+
+    // The leader with the supplied client reads the release (over TLS with its certificate) and adds
+    // member 2, which replicates to it over TLS with certificates only.
+    let added = client
+        .post(format!("https://localhost:{}/raft/members", addr1.port()))
+        .bearer_auth(SECRET)
+        .json(&add)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(added.status(), 200, "{}", added.text().await.unwrap());
+
+    // Member 2 accepts the leader's traffic with no bearer, and reports its mode.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let st: serde_json::Value = client
+            .get(format!("https://localhost:{}/raft/status", addr2.port()))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if st["leader"] == 1 {
+            assert_eq!(st["mode"], "certs");
+            assert_eq!(st["release"], "0.7.0");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "member 2 never heard from leader 1: {st}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // No client certificate: the TLS listener refuses the handshake.
+    let anonymous = reqwest::Client::builder()
+        .tls_certs_only([reqwest::Certificate::from_pem(&root).unwrap()])
+        .build()
+        .unwrap();
+    assert!(
+        anonymous
+            .get(format!("https://localhost:{}/raft/status", addr2.port()))
+            .send()
+            .await
+            .is_err()
+    );
+}
+
+/// The admission rule of each mode, on the protocol routes, the membership routes and status, over a
+/// plain connection where the identity is a request extension (so the bearer and the certificate can be
+/// varied independently).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_mode_admits_exactly_its_credentials() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, raft, access) = single_member(tmp.path()).await;
+    let identity = PeerIdentity {
+        id: 7,
+        not_after: 4_000_000_000,
+    };
+    for auth in [Auth::Secret, Auth::Either, Auth::Certificate] {
+        for (cert, bearer) in [(false, false), (false, true), (true, false), (true, true)] {
+            let app = talaan_raft::http::router_with_auth(
+                raft.clone(),
+                SECRET.into(),
+                talaan_raft::http::DEFAULT_BODY_LIMIT,
+                access.clone(),
+                auth,
+                talaan_raft::release_client(None).unwrap(),
+            )
+            .merge(talaan_raft::forward::router_with_auth(
+                dir.clone(),
+                SECRET.into(),
+                talaan_raft::forward::FORWARD_BODY_LIMIT,
+                access.clone(),
+                auth,
+            ));
+            let addr = serve_plain(app, cert.then_some(identity)).await;
+            let http = reqwest::Client::new();
+            let with_bearer = |r: reqwest::RequestBuilder| {
+                if bearer { r.bearer_auth(SECRET) } else { r }
+            };
+            let case = format!("{auth:?} cert={cert} bearer={bearer}");
+
+            // Protocol routes and forward: admitted when the mode's credential is present. An admitted
+            // request then fails to parse the "{}" body (400), so 401 means refused.
+            let admitted = match auth {
+                Auth::Secret => bearer,
+                Auth::Either => cert || bearer,
+                Auth::Certificate => cert,
+            };
+            for route in ["append", "vote", "prevote", "snapshot", "forward"] {
+                let r = with_bearer(http.post(format!("http://{addr}/raft/{route}")).body("{}"))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    r.status() != 401,
+                    admitted,
+                    "{case}: /raft/{route} gave {}",
+                    r.status()
+                );
+            }
+            let st = with_bearer(http.get(format!("http://{addr}/raft/status")))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                st.status() == 200,
+                admitted,
+                "{case}: status gave {}",
+                st.status()
+            );
+            if admitted {
+                let v: serde_json::Value = st.json().await.unwrap();
+                assert_eq!(v["mode"], auth.as_str(), "{case}");
+            }
+
+            // Membership routes: the secret only, whatever the mode. A member certificate never adds or
+            // removes a member.
+            let members = with_bearer(http.post(format!("http://{addr}/raft/members")).body("{}"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                members.status() != 401,
+                bearer,
+                "{case}: members gave {}",
+                members.status()
+            );
+        }
+    }
+}
+
+/// Serve a router on plain HTTP; with `identity`, every request carries it as its certificate identity.
+async fn serve_plain(app: axum::Router, identity: Option<PeerIdentity>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = match identity {
+        Some(peer) => app.layer(Extension(peer)),
+        None => app,
+    };
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    addr
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expired_or_revoked_identity_is_refused_in_certificate_mode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, raft, access) = single_member(tmp.path()).await;
+    let app = |access: Arc<Access>| {
+        talaan_raft::http::router_with_auth(
+            raft.clone(),
+            String::new(),
+            talaan_raft::http::DEFAULT_BODY_LIMIT,
+            access.clone(),
+            Auth::Certificate,
+            talaan_raft::release_client(None).unwrap(),
+        )
+        .merge(talaan_raft::forward::router_with_auth(
+            dir.clone(),
+            String::new(),
+            talaan_raft::forward::FORWARD_BODY_LIMIT,
+            access,
+            Auth::Certificate,
+        ))
+    };
+    // Valid certificate: admitted with no bearer at all.
+    let ok = serve_plain(
+        app(access.clone()),
+        Some(PeerIdentity {
+            id: 7,
+            not_after: 4_000_000_000,
+        }),
+    )
+    .await;
+    let http = reqwest::Client::new();
+    let r = http
+        .get(format!("http://{ok}/raft/status"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+
+    // Expired: refused, even with the secret, before the mode is read.
+    let expired = serve_plain(
+        app(access.clone()),
+        Some(PeerIdentity {
+            id: 7,
+            not_after: 1,
+        }),
+    )
+    .await;
+    let r = http
+        .get(format!("http://{expired}/raft/status"))
+        .bearer_auth(SECRET)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+
+    // Revoked: refused with 403 by the same check on every route.
+    talaan_raft::revoke_member(&raft, &access, 7).await.unwrap();
+    let revoked = serve_plain(
+        app(access.clone()),
+        Some(PeerIdentity {
+            id: 7,
+            not_after: 4_000_000_000,
+        }),
+    )
+    .await;
+    let r = http
+        .get(format!("http://{revoked}/raft/status"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn certificate_mode_requires_https_raft_urls_for_membership_changes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_dir, raft, access) = single_member(tmp.path()).await;
+    // Before any certificate mode router exists, the default accepts plain and local URLs.
+    let plain = Member {
+        raft_url: "http://127.0.0.1:1".into(),
+        ..member_entry(1)
+    };
+    talaan_raft::set_addresses(&raft, &access, 1, plain.clone())
+        .await
+        .expect("the default accepts http://");
+
+    // Building a certificate mode router turns the https-only rule on for this member.
+    let _router = talaan_raft::http::router_with_auth(
+        raft.clone(),
+        String::new(),
+        talaan_raft::http::DEFAULT_BODY_LIMIT,
+        access.clone(),
+        Auth::Certificate,
+        talaan_raft::release_client(None).unwrap(),
+    );
+    assert!(access.https_only());
+    for bad in ["http://127.0.0.1:1", "local://1"] {
+        let m = Member {
+            raft_url: bad.into(),
+            ..member_entry(1)
+        };
+        let e = talaan_raft::set_addresses(&raft, &access, 1, m).await;
+        assert!(
+            matches!(e, Err(MemberError::Refused(ref s)) if s.contains("not a valid URL")),
+            "{bad}: {e:?}"
+        );
+        let m = Member {
+            raft_url: bad.into(),
+            ..member_entry(9)
+        };
+        let e = talaan_raft::add_member(&raft, &access, 9, m, false).await;
+        assert!(
+            matches!(e, Err(MemberError::Refused(ref s)) if s.contains("not a valid URL")),
+            "{bad}: {e:?}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_release_answer_over_the_cap_is_not_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_dir, raft, access) = single_member(tmp.path()).await;
+    // A joiner whose release answer is valid JSON but larger than the cap (a release, then padding).
+    let padded = format!("\"0.7.0\"{}", " ".repeat(8 * 1024));
+    let joiner = axum::Router::new().route(
+        "/raft/release",
+        axum::routing::get(move || {
+            let padded = padded.clone();
+            async move { ([("content-type", "application/json")], padded) }
+        }),
+    );
+    let (joiner_addr, _) = serve_tls(joiner, false).await;
+    let app = talaan_raft::http::router_with_auth(
+        raft.clone(),
+        SECRET.into(),
+        talaan_raft::http::DEFAULT_BODY_LIMIT,
+        access.clone(),
+        Auth::Either,
+        talaan_raft::release_client_with_identity(
+            Some(root_pem().as_slice()),
+            Some(member_identity()),
+        )
+        .unwrap(),
+    );
+    let (addr, _) = serve_tls(app, false).await;
+    // Refused at once as "no release". Without the cap the release 0.7.0 would pass the gate and the
+    // add would wait on a learner that never comes, so the timeout below would fail.
+    let r = tokio::time::timeout(
+        Duration::from_secs(5),
+        member_client()
+            .post(format!("https://localhost:{}/raft/members", addr.port()))
+            .bearer_auth(SECRET)
+            .json(&AddMember {
+                id: 9,
+                member: https_member(joiner_addr.port()),
+                voter: false,
+            })
+            .send(),
+    )
+    .await
+    .expect("the refusal comes at once")
+    .unwrap();
+    assert_eq!(r.status(), 422);
+    assert!(r.text().await.unwrap().contains("no release"));
+}
+
+#[test]
+fn status_fields_are_serde_defaulted_both_ways() {
+    // An old member's status (no mode fields) reads into the new shape.
+    let old = r#"{"id":1,"state":"Leader","leader":1,"term":2,"last_applied":3,
+        "voters":[1],"members":{},"release":"0.7.0"}"#;
+    let st: talaan_raft::Status = serde_json::from_str(old).unwrap();
+    assert_eq!(st.mode, None);
+    assert_eq!(st.accepted_member_spki, None);
+    assert_eq!(st.cert_issuer_spki, None);
+    // A status without the fields set does not write them, so an old reader sees what it always saw.
+    let v = serde_json::to_value(&st).unwrap();
+    for k in ["mode", "accepted_member_spki", "cert_issuer_spki"] {
+        assert!(v.get(k).is_none(), "{k} written when unset");
+    }
+    // A new member's fields read back.
+    let new = r#"{"id":1,"state":"Leader","leader":1,"term":2,"last_applied":3,"voters":[1],
+        "members":{},"mode":"certs","accepted_member_spki":["sha256/AAA="],"cert_issuer_spki":"sha256/BBB="}"#;
+    let st: talaan_raft::Status = serde_json::from_str(new).unwrap();
+    assert_eq!(st.mode.as_deref(), Some("certs"));
+    assert_eq!(
+        st.accepted_member_spki,
+        Some(vec!["sha256/AAA=".to_string()])
+    );
+    assert_eq!(st.cert_issuer_spki.as_deref(), Some("sha256/BBB="));
+}

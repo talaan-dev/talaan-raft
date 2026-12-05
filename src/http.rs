@@ -2,6 +2,7 @@
 //! authenticated by a shared cluster secret (`Authorization: Bearer <secret>`). Serve it on a
 //! TLS listener, or on a private network only: the secret travels in every request.
 
+use crate::tls::PeerIdentity;
 use crate::{Access, Member, TalaanRaft, TypeConfig};
 use axum::{
     Json, Router,
@@ -33,7 +34,7 @@ struct SnapshotBody {
 
 struct Srv {
     raft: TalaanRaft,
-    secret: String,
+    auth: Auth,
     access: Arc<Access>,
     /// Reads a joiner's release before it is added.
     client: reqwest::Client,
@@ -50,6 +51,35 @@ pub const DEFAULT_BODY_LIMIT: usize = 64 * 1024 * 1024;
 /// Every other Raft route (votes, membership): small messages only.
 pub const SMALL_BODY_LIMIT: usize = 1024 * 1024;
 
+/// How a Raft route admits a request (see [`router_with_auth`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Auth {
+    /// The cluster secret, as `Authorization: Bearer`. A client certificate is ignored (`cluster.auth = "secret"`).
+    #[default]
+    Secret,
+    /// A verified member certificate, or the cluster secret: either one is enough (`"both"`).
+    Either,
+    /// A verified member certificate only; the secret is not read on these routes (`"certs"`).
+    Certificate,
+}
+
+impl Auth {
+    /// The `mode` that `GET /raft/status` reports for this admission.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Auth::Secret => "secret",
+            Auth::Either => "both",
+            Auth::Certificate => "certs",
+        }
+    }
+}
+
+/// What the protocol routes check. Built once per router.
+pub(crate) struct Gate {
+    pub(crate) secret: String,
+    pub(crate) auth: Auth,
+}
+
 /// Routes to merge into the server's HTTP listener. Snapshots and AppendEntries batches up to
 /// [`DEFAULT_BODY_LIMIT`]; the rest up to [`SMALL_BODY_LIMIT`]. The cluster secret is checked
 /// from the headers before any body is read. `access` is the member's (`Cluster::access`): a
@@ -65,36 +95,93 @@ pub fn router_with_body_limit(
     limit: usize,
     access: Arc<Access>,
 ) -> Router {
+    router_with_auth(
+        raft,
+        secret,
+        limit,
+        access,
+        Auth::Secret,
+        crate::release_client(None).expect("a client without a CA always builds"),
+    )
+}
+
+/// [`router_with_body_limit`] with the admission mode and the client that reads a joiner's release.
+/// `auth` decides what the protocol routes and `/raft/status` accept: the secret, a verified member
+/// certificate (the `PeerIdentity` request extension), or either. Membership routes
+/// (`/raft/members*`) take the secret only, whatever `auth` is: a member certificate never changes
+/// membership. `release` comes from `crate::release_client` or `crate::release_client_with_identity`:
+/// it must trust the joiner's CA and present this member's certificate, because a TLS listener asks
+/// for one. `refuse_revoked` runs first on every route, so an expired or revoked identity never
+/// reaches `auth`.
+pub fn router_with_auth(
+    raft: TalaanRaft,
+    secret: String,
+    limit: usize,
+    access: Arc<Access>,
+    auth: Auth,
+    release: reqwest::Client,
+) -> Router {
     let big = || DefaultBodyLimit::max(limit);
-    Router::new()
+    if auth != Auth::Secret {
+        access.require_https();
+    }
+    let gate = Arc::new(Gate {
+        secret: secret.clone(),
+        auth,
+    });
+    let protocol = Router::new()
         .route("/raft/append", post(append).layer(big()))
         .route("/raft/vote", post(vote))
         .route("/raft/prevote", post(pre_vote))
         .route("/raft/snapshot", post(snapshot).layer(big()))
         .route("/raft/status", axum::routing::get(status))
+        .route_layer(axum::middleware::from_fn_with_state(gate, require_auth));
+    let membership = Router::new()
         .route("/raft/members", post(add_member))
         .route(
             "/raft/members/{id}",
             axum::routing::delete(remove_member).put(set_addresses),
         )
         .route_layer(axum::middleware::from_fn_with_state(
-            Arc::new(secret.clone()),
+            Arc::new(secret),
             require_bearer,
-        ))
+        ));
+    Router::new()
+        .merge(protocol)
+        .merge(membership)
         // Unauthenticated on purpose: the release is the only thing it exposes, and it is read before a
         // joiner is a member, so no credential can be sent to it.
-        .route("/raft/release", axum::routing::get(release))
+        .route("/raft/release", axum::routing::get(release_route))
         .route_layer(axum::middleware::from_fn_with_state(
             access.clone(),
             crate::access::refuse_revoked,
         ))
         .with_state(Arc::new(Srv {
             raft,
-            secret,
+            auth,
             access,
-            client: crate::release_client(None).expect("a client without a CA always builds"),
+            client: release,
         }))
         .layer(DefaultBodyLimit::max(SMALL_BODY_LIMIT))
+}
+
+/// Admits a request on a protocol route by the router's [`Auth`], from its headers and its
+/// certificate identity alone, before any extractor reads the body.
+pub(crate) async fn require_auth(
+    State(gate): State<Arc<Gate>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let by_cert = req.extensions().get::<PeerIdentity>().is_some();
+    let ok = match gate.auth {
+        Auth::Secret => bearer_ok(&gate.secret, req.headers()),
+        Auth::Either => by_cert || bearer_ok(&gate.secret, req.headers()),
+        Auth::Certificate => by_cert,
+    };
+    if !ok {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    next.run(req).await
 }
 
 /// Refuses a request without the cluster secret from its headers alone, before any extractor
@@ -108,10 +195,6 @@ pub(crate) async fn require_bearer(
         return StatusCode::UNAUTHORIZED.into_response();
     }
     next.run(req).await
-}
-
-fn authorized(s: &Srv, h: &HeaderMap) -> bool {
-    bearer_ok(&s.secret, h)
 }
 
 /// The request carries `Authorization: Bearer <secret>` (compared in constant time).
@@ -134,13 +217,9 @@ pub(crate) fn bearer_ok(secret: &str, h: &HeaderMap) -> bool {
     diff == 0 && given.len() == s.len()
 }
 
-/// Check the secret before looking at the body.
 // The error is the Response we send anyway.
 #[allow(clippy::result_large_err)]
-fn parse<T: DeserializeOwned>(s: &Srv, h: &HeaderMap, body: &[u8]) -> Result<T, Response> {
-    if !authorized(s, h) {
-        return Err(StatusCode::UNAUTHORIZED.into_response());
-    }
+fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, Response> {
     serde_json::from_slice(body)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()).into_response())
 }
@@ -152,8 +231,8 @@ fn reply<T: Serialize, E: std::fmt::Display>(r: Result<T, E>) -> Response {
     }
 }
 
-async fn append(State(s): State<Arc<Srv>>, h: HeaderMap, body: Bytes) -> Response {
-    let req: AppendEntriesRequest<TypeConfig> = match parse(&s, &h, &body) {
+async fn append(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
+    let req: AppendEntriesRequest<TypeConfig> = match parse(&body) {
         Ok(r) => r,
         Err(r) => return r,
     };
@@ -166,20 +245,18 @@ async fn append(State(s): State<Arc<Srv>>, h: HeaderMap, body: Bytes) -> Respons
     )
 }
 
-async fn pre_vote(State(s): State<Arc<Srv>>, h: HeaderMap, body: Bytes) -> Response {
-    let req: VoteRequest<TypeConfig> = match parse(&s, &h, &body) {
+async fn pre_vote(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
+    let req: VoteRequest<TypeConfig> = match parse(&body) {
         Ok(r) => r,
         Err(r) => return r,
     };
     reply(s.raft.pre_vote(req).await)
 }
 
-async fn status(State(s): State<Arc<Srv>>, h: HeaderMap) -> Response {
-    if !authorized(&s, &h) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
+async fn status(State(s): State<Arc<Srv>>) -> Response {
     let mut st = crate::status(&s.raft);
     st.release = s.access.own_release().map(str::to_string);
+    st.mode = Some(s.auth.as_str().to_string());
     Json(st).into_response()
 }
 
@@ -207,18 +284,18 @@ fn membership(r: Result<crate::Status, crate::MemberError>) -> Response {
     }
 }
 
-async fn release(State(s): State<Arc<Srv>>) -> Json<Option<String>> {
+async fn release_route(State(s): State<Arc<Srv>>) -> Json<Option<String>> {
     Json(s.access.own_release().map(str::to_string))
 }
 
-async fn add_member(State(s): State<Arc<Srv>>, h: HeaderMap, body: Bytes) -> Response {
-    let b: AddMember = match parse(&s, &h, &body) {
+async fn add_member(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
+    let b: AddMember = match parse(&body) {
         Ok(b) => b,
         Err(r) => return r,
     };
     // The joiner's URL is checked before anything is sent to it. Its release is read before it can
     // join (design 2.11); a joiner that cannot be asked counts as old, and the add is refused.
-    if let Err(e) = crate::check_member(&b.member) {
+    if let Err(e) = crate::check_member(&b.member, s.access.https_only()) {
         return membership(Err::<crate::Status, _>(e));
     }
     let release = crate::fetch_release(&s.client, &b.member.raft_url).await;
@@ -228,39 +305,34 @@ async fn add_member(State(s): State<Arc<Srv>>, h: HeaderMap, body: Bytes) -> Res
 
 async fn remove_member(
     State(s): State<Arc<Srv>>,
-    h: HeaderMap,
     axum::extract::Path(id): axum::extract::Path<u64>,
 ) -> Response {
-    if !authorized(&s, &h) {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
     membership(crate::remove_member(&s.raft, id).await)
 }
 
 /// `PUT /raft/members/{id}` with a `Member` body: new addresses for an existing member.
 async fn set_addresses(
     State(s): State<Arc<Srv>>,
-    h: HeaderMap,
     axum::extract::Path(id): axum::extract::Path<u64>,
     body: Bytes,
 ) -> Response {
-    let m: Member = match parse(&s, &h, &body) {
+    let m: Member = match parse(&body) {
         Ok(m) => m,
         Err(r) => return r,
     };
-    membership(crate::set_addresses(&s.raft, id, m).await)
+    membership(crate::set_addresses(&s.raft, &s.access, id, m).await)
 }
 
-async fn vote(State(s): State<Arc<Srv>>, h: HeaderMap, body: Bytes) -> Response {
-    let req: VoteRequest<TypeConfig> = match parse(&s, &h, &body) {
+async fn vote(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
+    let req: VoteRequest<TypeConfig> = match parse(&body) {
         Ok(r) => r,
         Err(r) => return r,
     };
     reply(s.raft.vote(req).await)
 }
 
-async fn snapshot(State(s): State<Arc<Srv>>, h: HeaderMap, body: Bytes) -> Response {
-    let b: SnapshotBody = match parse(&s, &h, &body) {
+async fn snapshot(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
+    let b: SnapshotBody = match parse(&body) {
         Ok(b) => b,
         Err(r) => return r,
     };
@@ -291,6 +363,15 @@ pub fn client(ca_pem: Option<&[u8]>) -> Result<reqwest::Client, String> {
 /// `ca_pem`, the built-in and system roots are dropped (`tls_certs_only`), so only that CA can
 /// vouch for a member.
 pub fn client_builder(ca_pem: Option<&[u8]>) -> Result<reqwest::ClientBuilder, String> {
+    client_builder_with_identity(ca_pem, None)
+}
+
+/// [`client_builder`] that also presents `identity` (a member's certificate chain and key) to a server
+/// that asks for a client certificate. `None` presents nothing, as `client_builder` does.
+pub fn client_builder_with_identity(
+    ca_pem: Option<&[u8]>,
+    identity: Option<reqwest::Identity>,
+) -> Result<reqwest::ClientBuilder, String> {
     let mut b = reqwest::Client::builder();
     if let Some(pem) = ca_pem {
         let certs =
@@ -299,6 +380,9 @@ pub fn client_builder(ca_pem: Option<&[u8]>) -> Result<reqwest::ClientBuilder, S
             return Err("raft CA: no certificate in the PEM".into());
         }
         b = b.tls_certs_only(certs);
+    }
+    if let Some(identity) = identity {
+        b = b.identity(identity);
     }
     Ok(b)
 }
@@ -310,10 +394,20 @@ impl HttpNetwork {
 
     /// Like `new`, verifying members' `https://` raft URLs against `ca_pem` only.
     pub fn with_ca(secret: String, ca_pem: Option<&[u8]>) -> Result<Self, String> {
-        Ok(Self {
-            client: client(ca_pem)?,
-            secret,
-        })
+        Self::with_identity(secret, ca_pem, None)
+    }
+
+    /// Like `with_ca`, presenting `identity` (this member's certificate and key) to the peers that ask for
+    /// one. Only the certificate mode needs it; `None` is `with_ca`.
+    pub fn with_identity(
+        secret: String,
+        ca_pem: Option<&[u8]>,
+        identity: Option<reqwest::Identity>,
+    ) -> Result<Self, String> {
+        let client = client_builder_with_identity(ca_pem, identity)?
+            .build()
+            .map_err(|e| format!("raft HTTP client: {e}"))?;
+        Ok(Self { client, secret })
     }
 }
 
