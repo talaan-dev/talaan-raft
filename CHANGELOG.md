@@ -13,7 +13,11 @@ All notable changes to this project are documented here. The format follows
   leader picks the cut and writes it into the entry, so every member applies the same one. Each call returns
   `CompactStep { scanned, done }`; call again until `done`. It is refused while a membership change is not
   committed, and while the version gate does not pass. Every member that takes part needs a compactor:
-  `Cluster::with_compactor(Arc<dyn Compactor>)`, backed by the store the `Directory` uses.
+  `Cluster::with_compactor(Arc<dyn Compactor>)`, backed by the store the `Directory` uses. A cut also waits
+  until every member reports a compactor (`GET /raft/compaction`). A member without one halts when it applies
+  a Compact entry rather than keeping history the cluster cut.
+- A compaction entry and its `Applied` record are written as one step under a lock, and a snapshot build reads
+  them under the same lock (after a few unlocked tries), so a snapshot never pairs a cut past its head.
 - **Snapshot format 3** carries the cut (`compacted_before`), the revoked set and the kept events under
   `kept`. It has no `events` key, so a 0.7.1 member refuses it instead of installing it without its cut. A
   writer uses the lowest format the state needs: format 3 once history was compacted, else 2, else 1.

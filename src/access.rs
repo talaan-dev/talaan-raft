@@ -21,6 +21,7 @@ use openraft::raft::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io::Cursor;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
@@ -37,6 +38,11 @@ pub struct Access {
     revoked: RwLock<BTreeSet<u64>>,
     /// Polled `release` of each other member, with when it was read.
     seen: Mutex<BTreeMap<u64, (Instant, Option<String>)>>,
+    /// Whether this member runs a compactor (`Cluster::with_compactor`). A member without one must
+    /// never take a Compact entry, so a compaction waits until every member reports one.
+    compacts: AtomicBool,
+    /// Polled compaction capability of each other member, with when it was read.
+    seen_compacts: Mutex<BTreeMap<u64, (Instant, bool)>>,
 }
 
 struct Release {
@@ -51,7 +57,27 @@ impl Access {
             release: OnceLock::new(),
             revoked: RwLock::new(BTreeSet::new()),
             seen: Mutex::new(BTreeMap::new()),
+            compacts: AtomicBool::new(false),
+            seen_compacts: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Record that this member runs a compactor.
+    pub(crate) fn set_compacts(&self) {
+        self.compacts.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether this member runs a compactor.
+    pub fn compacts(&self) -> bool {
+        self.compacts.load(Ordering::SeqCst)
+    }
+
+    /// Record whether `id` reported a compactor (`false` when it could not be asked).
+    pub fn observe_compacts(&self, id: u64, compacts: bool) {
+        self.seen_compacts
+            .lock()
+            .unwrap()
+            .insert(id, (Instant::now(), compacts));
     }
 
     /// Set this member's release and the minimum release for the gate. Only the first call counts.
@@ -92,6 +118,24 @@ impl Access {
             .lock()
             .unwrap()
             .insert(id, (Instant::now(), release));
+    }
+
+    /// Whether a compaction may be proposed: every member in `ids` runs the minimum release and has a
+    /// compactor. A member without one would keep history the others cut, so it blocks the cut.
+    pub(crate) fn compaction_ok(&self, ids: impl IntoIterator<Item = u64>) -> bool {
+        let ids: Vec<u64> = ids.into_iter().collect();
+        if !self.release_ok(ids.iter().copied()) {
+            return false;
+        }
+        let now = Instant::now();
+        let seen = self.seen_compacts.lock().unwrap();
+        ids.into_iter().all(|id| {
+            if id == self.id {
+                return self.compacts.load(Ordering::SeqCst);
+            }
+            seen.get(&id)
+                .is_some_and(|(at, c)| *c && now.duration_since(*at) <= RELEASE_MAX_AGE)
+        })
     }
 
     /// Whether every member in `ids` is known to run the minimum release or later. A member's

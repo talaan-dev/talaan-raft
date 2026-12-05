@@ -376,6 +376,19 @@ pub struct StateMachine {
     dir: Arc<Directory>,
     access: Arc<Access>,
     compactor: Option<Arc<dyn Compactor>>,
+    /// Held while a Compact is applied together with its `Applied` write, and while a build reads
+    /// `Applied` with the scan point (design 6). Without it a build can read an old `Applied` and a
+    /// newer scan point, and pair a cut past its head.
+    lock: Arc<std::sync::Mutex<()>>,
+}
+
+/// Builds that restart on a moving scan point before the last one holds the lock.
+const BUILD_TRIES: usize = 3;
+
+fn lock_guard(m: &std::sync::Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+    // A panic elsewhere leaves nothing half-written here (each section is one store commit), so
+    // a poisoned lock is still safe to take.
+    m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 /// Events per page when a snapshot is built (each page is read in its own transaction).
@@ -432,6 +445,7 @@ pub(crate) fn open(
         dir,
         access: access.clone(),
         compactor,
+        lock: Arc::new(std::sync::Mutex::new(())),
     };
     sm.recover(id).map_err(|e| e.to_string())?;
     // A record from before snapshot bytes were stored (0.7.1, phase 1) gets its bytes now, from
@@ -524,6 +538,24 @@ impl StateMachine {
             }
         }
         Ok(Some(out))
+    }
+
+    /// The `Applied` write for one entry. A Compact is applied here too, so the store's compact and
+    /// the record that says how far it went are one critical section (design 6): a build that holds
+    /// the lock reads the two together.
+    fn commit_applied(&self, compact: Option<u64>, mut rec: Applied) -> io::Result<Applied> {
+        let _guard = lock_guard(&self.lock);
+        if let Some(before) = compact {
+            let k = self
+                .compactor
+                .as_ref()
+                .ok_or_else(|| ioe("a compaction entry reached a member with no compactor"))?;
+            // Idempotent: the store makes a repeat a no-op, and a crash before this write replays the entry.
+            k.compact(before)?;
+        }
+        rec.head = head(&self.dir)?;
+        put_meta(&self.db, "applied", &rec)?;
+        Ok(rec)
     }
 
     /// Give a record that has no stored bytes its bytes (startup only, see `open`).
@@ -758,18 +790,40 @@ impl StateMachine {
     /// id) cannot happen. A cut that lands during the pages restarts the build. Only storage errors
     /// are returned.
     fn build(&self) -> io::Result<SnapshotOf<TypeConfig, Cursor<Vec<u8>>>> {
-        loop {
-            if let Some(snap) = self.build_once()? {
+        for _ in 0..BUILD_TRIES {
+            if let Some(snap) = self.build_once(false)? {
                 return Ok(snap);
             }
         }
+        // The last try holds the lock, so no Compact can move the scan point during it.
+        self.build_once(true)?
+            .ok_or_else(|| ioe("snapshot build could not read a stable scan point"))
     }
 
-    fn build_once(&self) -> io::Result<Option<SnapshotOf<TypeConfig, Cursor<Vec<u8>>>>> {
+    /// One build. `locked`: the caller holds `lock` for the whole read (no restart is possible).
+    /// `Ok(None)`: the scan point moved under an unlocked read; the caller tries again.
+    fn build_once(
+        &self,
+        locked: bool,
+    ) -> io::Result<Option<SnapshotOf<TypeConfig, Cursor<Vec<u8>>>>> {
+        let _guard = locked.then(|| lock_guard(&self.lock));
         let a: Applied = get_meta(&self.db, "applied")?.unwrap_or_default();
         let scanned = self.scanned()?;
-        let Some(events) = self.kept_upto(a.head, scanned)? else {
-            return Ok(None);
+        // A cut past the head is never a valid pairing (a follower refuses it): retry, or fail loudly.
+        let events = if scanned > a.head + 1 {
+            None
+        } else {
+            self.kept_upto(a.head, scanned)?
+        };
+        let Some(events) = events else {
+            return if locked {
+                Err(ioe(format!(
+                    "snapshot build saw scan point {scanned} past applied head {} under the lock",
+                    a.head
+                )))
+            } else {
+                Ok(None)
+            };
         };
         let format = snapshot_format(!a.revoked.is_empty(), scanned > 0);
         let cut = if format == 3 { scanned } else { 0 };
@@ -835,6 +889,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         while let Some((entry, responder)) = entries.try_next().await? {
             let log_id = entry.log_id();
             let mut revoked = None;
+            let mut compact = None;
             let out = match entry.payload {
                 EntryPayload::Blank => vec![],
                 EntryPayload::Normal(Entry::Events(batch)) => {
@@ -847,20 +902,18 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                     vec![]
                 }
                 EntryPayload::Normal(Entry::Compact(c)) => {
-                    // Idempotent (the store makes a repeat a no-op), and the store commits before the
-                    // Applied write below: a crash in between replays this entry. Without a
-                    // compactor the entry is logged, not applied, so this member's kept history
-                    // differs from the leader's: every member that takes part needs `with_compactor`.
-                    match self.compactor.clone() {
-                        Some(k) => {
-                            let before = c.compact.before;
-                            off(move || k.compact(before).map(|_| ())).await?;
-                        }
-                        None => tracing::error!(
-                            index = log_id.index(),
-                            "a compaction entry was not applied: this member has no compactor"
-                        ),
+                    // Refused without a compactor: skipping it would keep history the leader cut, and
+                    // the member would diverge silently. The error halts this member (openraft
+                    // treats an apply error as fatal); the gate keeps such a member out of cuts.
+                    if self.compactor.is_none() {
+                        return Err(ioe(format!(
+                            "compaction entry at log index {} cannot be applied: this member has no \
+                             compactor (Cluster::with_compactor). It would keep history the cluster cut",
+                            log_id.index()
+                        )));
                     }
+                    // Applied with the store's compact, under the lock (see `commit_applied`).
+                    compact = Some(c.compact.before);
                     vec![]
                 }
                 EntryPayload::Membership(m) => {
@@ -869,13 +922,9 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                 }
             };
             a.log_id = Some(log_id);
-            let (db, dir, mut rec) = (self.db.clone(), self.dir.clone(), a.clone());
-            a = off(move || {
-                rec.head = head(&dir)?;
-                put_meta(&db, "applied", &rec)?;
-                Ok(rec)
-            })
-            .await?;
+            let sm = self.clone();
+            let rec = a.clone();
+            a = off(move || sm.commit_applied(compact, rec)).await?;
             // Only after the record above: a crash in between replays the Revoke, and inserting twice is a no-op.
             if let Some(id) = revoked {
                 self.access.add_revoked(id);
@@ -888,8 +937,11 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
     }
 
     async fn try_create_snapshot_builder(&mut self, force: bool) -> Option<Self::SnapshotBuilder> {
-        // A forced build (a follower needs a snapshot now) always runs. A policy build waits when a
-        // Revoke is in the snapshot and a member may be too old to read format 2 (design 2.11).
+        // A forced build (a follower needs a snapshot now) always runs, format 3 included: the
+        // follower is behind, and a format 3 snapshot is only ever made once the gate passed for a cut
+        // (the gate is checked on the policy path). A policy build waits when a Revoke is in the
+        // snapshot and a member may be too old to read format 2, or when history was cut and a member
+        // may lack a compactor (design 2.11).
         if !force {
             let me = self.clone();
             let read = off(move || {
@@ -901,12 +953,17 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                 Ok(read) => read,
                 Err(_) => return None,
             };
-            // A format 2 or 3 snapshot needs every member to read it (design 5, minimal format).
-            if (!a.revoked.is_empty() || scanned > 0)
-                && !self
-                    .access
-                    .release_ok(a.membership.membership().nodes().map(|(id, _)| *id))
-            {
+            // A format 2 or 3 snapshot needs every member to read it (design 5, minimal format). A
+            // format 3 one also needs every member to keep the history the cut removes (a compactor).
+            let members = a.membership.membership().nodes().map(|(id, _)| *id);
+            let ok = if scanned > 0 {
+                self.access.compaction_ok(members)
+            } else if !a.revoked.is_empty() {
+                self.access.release_ok(members)
+            } else {
+                true
+            };
+            if !ok {
                 tracing::warn!(
                     "snapshot deferred: the version gate does not pass (a member's release is unknown or old)"
                 );
@@ -1876,6 +1933,7 @@ mod cut_tests {
         let store = Arc::new(RedbStore::open(&root.join("talaan.redb")).unwrap());
         let access = Arc::new(Access::new(1));
         access.set_release("0.8.0", "0.8.0");
+        access.set_compacts();
         let sm = open_member(
             &root,
             &store,
@@ -1914,8 +1972,143 @@ mod cut_tests {
         );
         access.observe_release(2, Some("0.8.0".into()));
         assert!(
+            sm.try_create_snapshot_builder(false).await.is_none(),
+            "a release alone does not pass a cut: member 2 may have no compactor"
+        );
+        access.observe_compacts(2, true);
+        assert!(
             sm.try_create_snapshot_builder(false).await.is_some(),
             "the gate passes"
         );
+    }
+
+    /// An Entry as Raft logs it, built from its JSON (the form `golden` tests use).
+    fn entry(index: u64, payload: serde_json::Value) -> EntryOf<TypeConfig> {
+        serde_json::from_value(serde_json::json!({
+            "log_id": {"leader_id": 1, "index": index},
+            "payload": {"Normal": payload},
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_compact_entry_on_a_member_without_a_compactor_halts_it() {
+        // No compactor: the Compact is an apply error, never a skipped entry (the member would keep
+        // history the cluster cut and diverge silently).
+        let t = tempfile::tempdir().unwrap();
+        let store = Arc::new(RedbStore::open(&t.path().join("talaan.redb")).unwrap());
+        let mut sm = open_member(t.path(), &store, None, Arc::new(Access::new(1)));
+        let e = entry(1, serde_json::json!({"compact": {"before": 1}}));
+        let stream = futures_util::stream::iter(vec![Ok::<_, io::Error>((e, None))]);
+        let err = openraft::storage::RaftStateMachine::apply(&mut sm, stream)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no compactor"), "{err}");
+    }
+
+    #[test]
+    fn a_build_never_pairs_a_cut_past_its_head() {
+        // The applied head lags the scan point (a store commit ahead of its Applied write, the
+        // case the lock prevents). The unlocked read retries and the last try fails loudly.
+        let t = tempfile::tempdir().unwrap();
+        let (store, sm) = fresh(t.path());
+        store.commit_batch(history(10)).unwrap();
+        store.compact(8).unwrap();
+        set_applied(&sm, 2);
+        assert!(
+            sm.build_once(false).unwrap().is_none(),
+            "a stale head retries"
+        );
+        assert!(
+            sm.build().is_err(),
+            "a cut past the head is an error, never a snapshot"
+        );
+    }
+
+    #[test]
+    fn a_build_racing_applies_never_pairs_a_cut_past_its_head() {
+        // Applies (the store commit, then the Compact with its Applied write) run beside builds.
+        // Every snapshot a build returns must have its cut at most one past its head.
+        let t = tempfile::tempdir().unwrap();
+        let (store, sm) = fresh(t.path());
+        let evs = history(120);
+        std::thread::scope(|s| {
+            let (store, sm) = (&store, &sm);
+            s.spawn(move || {
+                for (i, ev) in evs.into_iter().enumerate() {
+                    store.commit_batch(vec![ev]).unwrap();
+                    // The cut is the store head, one step behind, so a Compact always lands.
+                    let cut = i as u64 + 1;
+                    sm.commit_applied(Some(cut), Applied::default()).unwrap();
+                }
+            });
+            s.spawn(move || {
+                for _ in 0..200 {
+                    let snap = sm.build().unwrap();
+                    let d = decode(&snap.snapshot.get_ref().clone()).unwrap();
+                    assert!(
+                        d.compacted_before <= d.head + 1,
+                        "cut {} past head {}",
+                        d.compacted_before,
+                        d.head
+                    );
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn a_compaction_waits_for_a_member_with_no_compactor() {
+        use crate::access::Access;
+        let a = Access::new(1);
+        a.set_release("0.8.0", "0.8.0");
+        // This member has no compactor, so the gate fails even though every release passes.
+        assert!(!a.compaction_ok([1]));
+        a.set_compacts();
+        assert!(a.compaction_ok([1]));
+        a.observe_release(2, Some("0.8.0".into()));
+        assert!(
+            !a.compaction_ok([1, 2]),
+            "a polled member without a compactor blocks the cut"
+        );
+        a.observe_compacts(2, true);
+        assert!(a.compaction_ok([1, 2]));
+    }
+
+    #[test]
+    fn a_cut_member_refuses_the_071_body_it_cannot_represent() {
+        // The real 0.7.1 snapshot body (format 1, no cut). A member whose history was cut cannot
+        // take it: installing would bring back the rows the cut removed.
+        let t = tempfile::tempdir().unwrap();
+        let (store, sm) = fresh(t.path());
+        store.commit_batch(history(5)).unwrap();
+        store.compact(3).unwrap();
+        let bytes = include_bytes!("../testdata/v0.6.0/snapshot_data_v071.json").to_vec();
+        let err = sm
+            .install(Default::default(), Cursor::new(bytes))
+            .unwrap_err();
+        assert!(err.to_string().contains("refusing a format 1"), "{err}");
+    }
+
+    #[test]
+    fn a_cut_member_refuses_a_format_two_snapshot_too() {
+        // Format 2 (a revoked set, no cut) is refused for the same reason as format 1: the member's
+        // history below the cut is gone, so the snapshot cannot describe it.
+        let evs = history(12);
+        let head = evs.len() as u64;
+        let t = tempfile::tempdir().unwrap();
+        let (ls, _) = fresh(&t.path().join("leader"));
+        ls.commit_batch(evs).unwrap();
+        let events = kept(&ls);
+        let (fs, fsm) = fresh(&t.path().join("compacted"));
+        fs.import_batch(&events).unwrap();
+        set_applied(&fsm, head);
+        fs.compact(4).unwrap();
+        let f2 = encode(head, 2, 0, &BTreeSet::from([7]), events).unwrap();
+        let err = fsm
+            .install(Default::default(), Cursor::new(f2))
+            .expect_err("a cut member refuses format 2")
+            .to_string();
+        assert!(err.contains("refusing a format 2 snapshot"), "{err}");
     }
 }

@@ -84,6 +84,7 @@ pub fn router_with_body_limit(
         // Unauthenticated on purpose: the release is the only thing it exposes, and it is read before a
         // joiner is a member, so no credential can be sent to it.
         .route("/raft/release", axum::routing::get(release))
+        .route("/raft/compaction", axum::routing::get(compaction))
         .route_layer(axum::middleware::from_fn_with_state(
             access.clone(),
             crate::access::refuse_revoked,
@@ -211,6 +212,11 @@ async fn release(State(s): State<Arc<Srv>>) -> Json<Option<String>> {
     Json(s.access.own_release().map(str::to_string))
 }
 
+/// Whether this member runs a compactor (see `Cluster::with_compactor`).
+async fn compaction(State(s): State<Arc<Srv>>) -> Json<bool> {
+    Json(s.access.compacts())
+}
+
 async fn add_member(State(s): State<Arc<Srv>>, h: HeaderMap, body: Bytes) -> Response {
     let b: AddMember = match parse(&s, &h, &body) {
         Ok(b) => b,
@@ -223,6 +229,8 @@ async fn add_member(State(s): State<Arc<Srv>>, h: HeaderMap, body: Bytes) -> Res
     }
     let release = crate::fetch_release(&s.client, &b.member.raft_url).await;
     s.access.observe_release(b.id, release);
+    let compacts = crate::fetch_compacts(&s.client, &b.member.raft_url).await;
+    s.access.observe_compacts(b.id, compacts);
     membership(crate::add_member(&s.raft, &s.access, b.id, b.member, b.voter).await)
 }
 

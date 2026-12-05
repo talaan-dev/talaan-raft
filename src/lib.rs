@@ -215,7 +215,9 @@ impl Cluster {
     /// history itself. Call before `start`; a member without one refuses to cut or install a
     /// format-3 snapshot, and it logs (does not apply) a `Compact` entry it receives.
     pub fn with_compactor(self, compactor: Arc<dyn Compactor>) -> Self {
-        let _ = self.shared.compactor.set(compactor);
+        if self.shared.compactor.set(compactor).is_ok() {
+            self.shared.access.set_compacts();
+        }
         self
     }
 
@@ -390,10 +392,10 @@ impl Cluster {
         if !self
             .shared
             .access
-            .release_ok(committed.membership().nodes().map(|(n, _)| *n))
+            .compaction_ok(committed.membership().nodes().map(|(n, _)| *n))
         {
             return Err(MemberError::Refused(
-                "the version gate does not pass: a member's release is unknown or older than compaction needs"
+                "the version gate does not pass: a member's release is unknown or older than compaction needs, or a member has no compactor"
                     .into(),
             ));
         }
@@ -474,7 +476,18 @@ pub async fn poll_releases(raft: &TalaanRaft, access: &Access, client: &reqwest:
         .filter(|(id, _)| **id != st.id && !access.is_revoked(**id))
     {
         access.observe_release(*id, fetch_release(client, &m.raft_url).await);
+        access.observe_compacts(*id, fetch_compacts(client, &m.raft_url).await);
     }
+}
+
+/// Whether a member reports a compactor on `GET /raft/compaction`. Unreachable or unknown counts as
+/// no: the cut waits for it.
+pub(crate) async fn fetch_compacts(client: &reqwest::Client, raft_url: &str) -> bool {
+    let url = format!("{}/raft/compaction", raft_url.trim_end_matches('/'));
+    let Ok(resp) = client.get(url).send().await else {
+        return false;
+    };
+    resp.json::<bool>().await.unwrap_or(false)
 }
 
 /// The `release` a member reports on `GET /raft/release`, or `None` when it reports none or cannot be
