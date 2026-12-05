@@ -94,7 +94,10 @@ async fn leader_with_snapshot(
         .unwrap();
     let start = Instant::now();
     while talaan_raft::status(&raft_a).leader != Some(1) {
-        assert!(start.elapsed() < Duration::from_secs(10), "no leader elected");
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "no leader elected"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     raft_a.trigger().snapshot().await.unwrap();
@@ -102,7 +105,10 @@ async fn leader_with_snapshot(
         if let Some(s) = raft_a.get_snapshot().await.unwrap() {
             break s;
         }
-        assert!(start.elapsed() < Duration::from_secs(10), "no snapshot built");
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "no snapshot built"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     (cluster_a, raft_a, snap)
@@ -217,18 +223,26 @@ async fn a_concurrent_append_and_snapshot_both_complete() {
     let tmp_b = tempfile::tempdir().unwrap();
     let cluster_b = Cluster::new(2).with_release("0.7.0", "0.7.0");
     let raft_b = cluster_b
-        .start(directory(&cluster_b, tmp_b.path()), tmp_b.path(), LocalNetwork::default())
+        .start(
+            directory(&cluster_b, tmp_b.path()),
+            tmp_b.path(),
+            LocalNetwork::default(),
+        )
         .await
         .unwrap();
     let base_b = serve(&raft_b, &cluster_b).await;
 
     let append = AppendEntriesRequest::<TypeConfig> {
-        vote: vote.clone(),
+        vote,
         prev_log_id: None,
         entries: vec![],
         leader_commit: None,
     };
-    let body = Body { vote, meta: snap.meta.clone(), data };
+    let body = Body {
+        vote,
+        meta: snap.meta.clone(),
+        data,
+    };
     let both = async {
         tokio::join!(
             post(&base_b, "/raft/append", &append),
@@ -238,6 +252,11 @@ async fn a_concurrent_append_and_snapshot_both_complete() {
     let (append_res, snapshot_res) = tokio::time::timeout(Duration::from_secs(20), both)
         .await
         .expect("an append and a snapshot sent together did not both complete");
-    assert_eq!(snapshot_res.0, reqwest::StatusCode::OK, "{}", snapshot_res.1);
+    assert_eq!(
+        snapshot_res.0,
+        reqwest::StatusCode::OK,
+        "{}",
+        snapshot_res.1
+    );
     assert_eq!(append_res.0, reqwest::StatusCode::OK, "{}", append_res.1);
 }
