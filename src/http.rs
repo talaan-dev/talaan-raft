@@ -38,6 +38,10 @@ struct Srv {
     access: Arc<Access>,
     /// Reads a joiner's release before it is added.
     client: reqwest::Client,
+    /// Held by `append` across `append_entries` and by `snapshot` across its committed-log-id
+    /// check and install, so an append cannot move the committed log id between them. It covers
+    /// only requests that arrive over HTTP; a member reached in-process bypasses it.
+    log_gate: tokio::sync::Mutex<()>,
 }
 
 /// The largest snapshot or AppendEntries batch a member accepts by default. A snapshot is the
@@ -94,6 +98,7 @@ pub fn router_with_body_limit(
             secret,
             access,
             client: crate::release_client(None).expect("a client without a CA always builds"),
+            log_gate: tokio::sync::Mutex::new(()),
         }))
         .layer(DefaultBodyLimit::max(SMALL_BODY_LIMIT))
 }
@@ -159,6 +164,7 @@ async fn append(State(s): State<Arc<Srv>>, h: HeaderMap, body: Bytes) -> Respons
         Err(r) => return r,
     };
     // AppendResult has no serde; its hint-free twin does, and both convert with Into.
+    let _gate = s.log_gate.lock().await;
     reply(
         s.raft
             .append_entries(req)
@@ -287,10 +293,10 @@ async fn snapshot(State(s): State<Arc<Srv>>, h: HeaderMap, body: Bytes) -> Respo
         Ok(b) => b,
         Err(r) => return r,
     };
+    // Held from the committed read to the install: `append` takes the same gate, so the committed
+    // log id cannot move in between. Snapshots are rare, so appends waiting on this is acceptable.
+    let _gate = s.log_gate.lock().await;
     // Read from RaftCore, not from the metrics watch, which can lag behind the committed log id.
-    // It can still advance between this read and the install (an append from the leader), which
-    // this check cannot see; openraft's own assertion would then still fire. Closing that window
-    // needs an openraft call that checks and installs atomically. Refusing is safe: the sender retries.
     let committed = match s
         .raft
         .with_raft_state(|st| st.local_committed().cloned())
