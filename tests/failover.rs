@@ -26,7 +26,7 @@ fn member(id: u64) -> Member {
 
 async fn boot_c(id: u64, data: &Path, net: &LocalNetwork) -> (Node, Cluster) {
     let store = talaan_store_redb::RedbStore::open(&data.join("talaan.redb")).unwrap();
-    let cluster = Cluster::new(id);
+    let cluster = Cluster::new(id).with_release("0.7.0", "0.7.0");
     let dir = Arc::new(
         Directory::new(
             Arc::new(store),
@@ -209,7 +209,9 @@ async fn over_http_a_late_member_catches_up_from_a_snapshot() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let store = talaan_store_redb::RedbStore::open(&t.path().join("talaan.redb")).unwrap();
-        let cluster = Cluster::new(id).with_snapshot_every(5);
+        let cluster = Cluster::new(id)
+            .with_snapshot_every(5)
+            .with_release("0.7.0", "0.7.0");
         let dir = Arc::new(
             Directory::new(
                 Arc::new(store),
@@ -223,7 +225,7 @@ async fn over_http_a_late_member_catches_up_from_a_snapshot() {
         );
         let net = talaan_raft::http::HttpNetwork::new(SECRET.into());
         let raft = cluster.start(dir.clone(), t.path(), net).await.unwrap();
-        let app = talaan_raft::http::router(raft.clone(), SECRET.into());
+        let app = talaan_raft::http::router(raft.clone(), SECRET.into(), cluster.access());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         members.insert(
             id,

@@ -11,7 +11,7 @@
 //! request uses a fresh connection, so a dead leader shows up as "refused" rather than as a broken
 //! pooled connection.
 
-use crate::{Cluster, status};
+use crate::{Access, Cluster, status};
 use axum::{
     Json, Router,
     body::Bytes,
@@ -79,9 +79,11 @@ impl HttpForwarder {
         loop {
             // The leader as this member sees it now (it may change between tries).
             let st = status(&raft);
+            // A revoked leader is not sent to: a write to it would hand over this member's data.
+            let access = self.cluster.access();
             let leader = st
                 .leader
-                .filter(|l| *l != st.id)
+                .filter(|l| *l != st.id && !access.is_revoked(*l))
                 .and_then(|l| st.members.get(&l).cloned());
             let Some(leader) = leader else {
                 if start.elapsed() >= FIND_LEADER {
@@ -169,17 +171,26 @@ pub const FORWARD_BODY_LIMIT: usize = 4 * 1024 * 1024;
 /// The leader side: `POST /raft/forward`, to serve on the Raft listener next to `http::router`.
 /// The cluster secret is what makes the leader trust the follower's `who`; it is checked from the
 /// headers before the body is read. Writes up to [`FORWARD_BODY_LIMIT`].
-pub fn router(dir: Arc<Directory>, secret: String) -> Router {
-    router_with_body_limit(dir, secret, FORWARD_BODY_LIMIT)
+pub fn router(dir: Arc<Directory>, secret: String, access: Arc<Access>) -> Router {
+    router_with_body_limit(dir, secret, FORWARD_BODY_LIMIT, access)
 }
 
 /// [`router`] with another largest accepted write, in bytes.
-pub fn router_with_body_limit(dir: Arc<Directory>, secret: String, limit: usize) -> Router {
+pub fn router_with_body_limit(
+    dir: Arc<Directory>,
+    secret: String,
+    limit: usize,
+    access: Arc<Access>,
+) -> Router {
     Router::new()
         .route("/raft/forward", post(handle))
         .route_layer(axum::middleware::from_fn_with_state(
             Arc::new(secret.clone()),
             crate::http::require_bearer,
+        ))
+        .route_layer(axum::middleware::from_fn_with_state(
+            access,
+            crate::access::refuse_revoked,
         ))
         .with_state(Arc::new(Srv { dir, secret }))
         .layer(axum::extract::DefaultBodyLimit::max(limit))

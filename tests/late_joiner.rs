@@ -40,7 +40,7 @@ async fn node(id: u64, tmp: &tempfile::TempDir) -> Node {
         .start(dir.clone(), tmp.path(), HttpNetwork::new(SECRET.into()))
         .await
         .unwrap();
-    let app = talaan_raft::http::router(raft.clone(), SECRET.into());
+    let app = talaan_raft::http::router(raft.clone(), SECRET.into(), cl.access());
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     std::mem::forget(cl);
     Node {

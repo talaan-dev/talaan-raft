@@ -83,7 +83,9 @@ fn old_server(path: &Path) -> Arc<dyn EntryStore> {
 
 async fn boot(id: u64, data: &Path, net: &LocalNetwork) -> (Arc<Directory>, Cluster) {
     let store = talaan_store_redb::RedbStore::open(&data.join("talaan.redb")).unwrap();
-    let cluster = Cluster::new(id).with_snapshot_every(5);
+    let cluster = Cluster::new(id)
+        .with_snapshot_every(5)
+        .with_release("0.7.0", "0.7.0");
     let dir = Arc::new(
         Directory::new(
             Arc::new(store),
@@ -132,10 +134,12 @@ async fn seed_keeps_history_and_members_copy_it() {
 
     // Members join afterwards and copy everything (from a snapshot: the log was purged).
     let raft = c1.raft().unwrap();
-    talaan_raft::add_member(raft, 2, member(2), true)
+    c1.access().observe_release(2, Some("0.7.0".into()));
+    talaan_raft::add_member(raft, &c1.access(), 2, member(2), true)
         .await
         .unwrap();
-    talaan_raft::add_member(raft, 3, member(3), true)
+    c1.access().observe_release(3, Some("0.7.0".into()));
+    talaan_raft::add_member(raft, &c1.access(), 3, member(3), true)
         .await
         .unwrap();
     for d in [&d2, &d3] {

@@ -1,0 +1,1 @@
+{"log_id":{"leader_id":0,"index":0},"payload":{"Membership":{"configs":[[1]],"nodes":{"1":{"raft_url":"local://1","ldap_url":"ldap://n1:389","api_url":"http://n1:8080"}}}}}

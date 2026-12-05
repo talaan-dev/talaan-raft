@@ -6,7 +6,33 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-## [0.6.0] - 2026-12-05
+### Added
+- **Removing a member is committed to the log.** A new
+  log entry, `Entry::Revoke`, names a member id. Once it commits, every member refuses that id's Raft traffic
+  (inbound on both HTTP routers and outbound sends), and `add_member` refuses to reuse the id. The entry is
+  `{"revoke":N}`; `Entry::Events` is the 0.7.1 batch, unchanged on the wire, so 0.7.1 members read every entry
+  that is not a Revoke.
+- Snapshot format 2 carries the revoked set. A snapshot without a `format` key is format 1, the 0.7.1 shape. A
+  member refuses a snapshot format it does not know.
+- `tls::server_config` (the Raft listener's TLS config: session resumption and TLS 1.3 tickets off) and
+  `tls::peer_identity` (the member id and `notAfter` of a client certificate's URI SAN). The server binary
+  attaches the identity to each connection; the routers refuse an expired one (401) or a revoked one (403)
+  before any handler runs.
+- `Cluster::with_release` and `Cluster::access`. Status reports `release`. `revoke_member` and `poll_releases`.
+  Membership and snapshot gates: a Revoke waits for a committed membership with no pending change, and a
+  format-2 snapshot is not built, while any member's release is unknown or older than the minimum given to
+  `with_release`. Unknown counts as old. `add_member` refuses a joiner whose release is unknown or older; the
+  HTTP add route reads the joiner's `/raft/status` first. Until a member calls `with_release`, the gate fails
+  closed, so `add_member` refuses every joiner.
+
+### Changed
+- **Breaking:** `http::router`, `http::router_with_body_limit`, `forward::router` and `forward::router_with_body_limit`
+  take the member's `Arc<Access>` (from `Cluster::access`). `add_member` takes `&Access`.
+- **Breaking:** `Cluster::start` requires a network whose client implements `RaftNetworkV2`; the network is wrapped so
+  that no send to a revoked member leaves the member.
+- The lock resolves openraft 0.10.2, the version talaan ships (openraft's 0.10.1 is still accepted by the requirement).
+
+ - 2026-12-05
 
 ### Changed
 - **An append that carries entries may wait up to 400 ms for a follower's answer** (it waited 100 ms, openraft's
