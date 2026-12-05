@@ -1003,26 +1003,36 @@ mod golden {
     }
 
     #[test]
-    fn a_071_reader_decodes_the_new_events_bytes() {
-        // The same bytes decode with the 0.7.1 payload type: an Events entry is unchanged on the wire.
+    fn new_events_entries_decode_with_the_071_payload_type() {
+        // Encode a 0.7.1 batch with the current type, then read those bytes with the 0.7.1 type:
+        // the decoded batch must be the same.
         for bytes in LOG_ENTRIES {
-            let old: OldEntry = serde_json::from_slice(bytes).unwrap();
-            if let EntryPayload::Normal(batch) = old.payload {
-                assert!(!batch.0.is_empty(), "the fixture batch carries events");
-            }
+            let e: EntryOf<TypeConfig> = serde_json::from_slice(bytes).unwrap();
+            let EntryPayload::Normal(Entry::Events(batch)) = &e.payload else {
+                continue;
+            };
+            let encoded = serde_json::to_vec(&e).unwrap();
+            let old: OldEntry = serde_json::from_slice(&encoded).unwrap();
+            let EntryPayload::Normal(old_batch) = old.payload else {
+                panic!("payload changed")
+            };
+            assert_eq!(old_batch, *batch);
         }
     }
 
     #[test]
-    fn a_revoke_entry_is_refused_by_a_071_reader_and_read_by_rev5() {
+    fn revoke_entry_bytes_are_refused_by_the_071_payload_type() {
         let revoke = br#"{"log_id":{"leader_id":1,"index":8},"payload":{"Normal":{"revoke":7}}}"#;
-        assert!(serde_json::from_slice::<OldEntry>(revoke).is_err());
-        let e: EntryOf<TypeConfig> = serde_json::from_slice(revoke).unwrap();
-        assert!(matches!(
-            e.payload,
-            EntryPayload::Normal(Entry::Revoke(Revoke { revoke: 7 }))
-        ));
+        // Written by the current code, byte for byte.
+        let e = EntryOf::<TypeConfig> {
+            log_id: serde_json::from_slice::<EntryOf<TypeConfig>>(revoke)
+                .unwrap()
+                .log_id,
+            payload: EntryPayload::Normal(Entry::Revoke(Revoke { revoke: 7 })),
+        };
         assert_eq!(serde_json::to_vec(&e).unwrap(), revoke);
+        // A 0.7.1 reader expects a batch array here, so the object is an error, not a skipped entry.
+        assert!(serde_json::from_slice::<OldEntry>(revoke).is_err());
     }
 
     #[test]
@@ -1048,6 +1058,17 @@ mod golden {
         assert_eq!((back.format, back.revoked), (2, BTreeSet::from([7])));
         assert!(check_format(1).is_ok() && check_format(2).is_ok());
         assert!(check_format(3).is_err() && check_format(0).is_err());
+    }
+
+    #[test]
+    fn golden_071_status_reads_with_no_release() {
+        let st: crate::Status =
+            serde_json::from_slice(include_bytes!("../testdata/v0.6.0/status_v071.json")).unwrap();
+        assert_eq!((st.id, st.leader), (1, Some(1)));
+        assert_eq!(
+            st.release, None,
+            "a 0.7.1 member reports no release, so the gate counts it as old"
+        );
     }
 
     #[test]

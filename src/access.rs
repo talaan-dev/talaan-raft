@@ -132,7 +132,8 @@ fn parse_release(s: &str) -> Option<(u64, u64, u64)> {
 fn unix_now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
+        // A clock that cannot be read must not make an expired identity look valid.
+        .map_or(i64::MAX, |d| d.as_secs() as i64)
 }
 
 /// Inbound: a request on a TLS listener carries its client's identity (see `tls::peer_identity`).
@@ -351,6 +352,17 @@ mod tests {
                 )))
             }
 
+            async fn pre_vote(
+                &mut self,
+                _rpc: VoteRequest<TypeConfig>,
+                _option: RPCOption,
+            ) -> Result<VoteResponse<TypeConfig>, RPCError<TypeConfig>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Err(RPCError::Unreachable(Unreachable::new(
+                    &std::io::Error::other("sent"),
+                )))
+            }
+
             async fn full_snapshot(
                 &mut self,
                 _vote: VoteOf<TypeConfig>,
@@ -392,6 +404,23 @@ mod tests {
             to_7.append_entries(append, opt()).await,
             Err(RPCError::Unreachable(_))
         ));
+        assert!(matches!(
+            to_7.pre_vote(vote(), opt()).await,
+            Err(RPCError::Unreachable(_))
+        ));
+        let snapshot = SnapshotOf::<TypeConfig, Cursor<Vec<u8>>> {
+            meta: Default::default(),
+            snapshot: Cursor::new(Vec::new()),
+        };
+        let streamed = to_7
+            .full_snapshot(
+                openraft::Vote::new(1, 1),
+                snapshot,
+                std::future::pending(),
+                opt(),
+            )
+            .await;
+        assert!(matches!(streamed, Err(StreamingError::Unreachable(_))));
         assert_eq!(
             sent.load(Ordering::SeqCst),
             1,

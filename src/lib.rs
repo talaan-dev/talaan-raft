@@ -318,36 +318,36 @@ pub fn status(raft: &TalaanRaft) -> Status {
     }
 }
 
-/// Ask every other member of the cluster for its `release` (`GET /raft/status`) and record it in
-/// `access`. A member that cannot be asked, or reports none, is recorded as unknown: old, for the gate.
-pub async fn poll_releases(
-    raft: &TalaanRaft,
-    access: &Access,
-    client: &reqwest::Client,
-    secret: &str,
-) {
+/// A client for release reads: it never follows a redirect, so a read goes only to the URL it was given.
+/// With `ca_pem`, it trusts only the certificates in that PEM (as `http::client`).
+pub fn release_client(ca_pem: Option<&[u8]>) -> Result<reqwest::Client, String> {
+    http::client_builder(ca_pem)?
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(2))
+        .build()
+        .map_err(|e| format!("release client: {e}"))
+}
+
+/// Ask every other member of the cluster for its `release` and record it in `access`. Revoked members
+/// are not asked at all. A member that cannot be asked, or reports none, is recorded as unknown: old,
+/// for the gate. `client` comes from [`release_client`].
+pub async fn poll_releases(raft: &TalaanRaft, access: &Access, client: &reqwest::Client) {
     let st = status(raft);
-    for (id, m) in st.members.iter().filter(|(id, _)| **id != st.id) {
-        access.observe_release(*id, fetch_release(client, secret, &m.raft_url).await);
+    for (id, m) in st
+        .members
+        .iter()
+        .filter(|(id, _)| **id != st.id && !access.is_revoked(**id))
+    {
+        access.observe_release(*id, fetch_release(client, &m.raft_url).await);
     }
 }
 
-/// The `release` a member reports on its `/raft/status`, or `None` when it reports none or cannot be
-/// asked.
-pub(crate) async fn fetch_release(
-    client: &reqwest::Client,
-    secret: &str,
-    raft_url: &str,
-) -> Option<String> {
-    let url = format!("{}/raft/status", raft_url.trim_end_matches('/'));
-    match client
-        .get(url)
-        .bearer_auth(secret)
-        .timeout(Duration::from_secs(2))
-        .send()
-        .await
-    {
-        Ok(r) if r.status().is_success() => r.json::<Status>().await.ok().and_then(|s| s.release),
+/// The `release` a member reports on `GET /raft/release`, or `None` when it reports none or cannot be
+/// asked. No credential is sent: the route exposes only the release string.
+pub(crate) async fn fetch_release(client: &reqwest::Client, raft_url: &str) -> Option<String> {
+    let url = format!("{}/raft/release", raft_url.trim_end_matches('/'));
+    match client.get(url).send().await {
+        Ok(r) if r.status().is_success() => r.json::<Option<String>>().await.ok().flatten(),
         _ => None,
     }
 }
@@ -405,7 +405,7 @@ fn url_ok(u: &str, schemes: &[&str]) -> bool {
     })
 }
 
-fn check_member(m: &Member) -> Result<(), MemberError> {
+pub(crate) fn check_member(m: &Member) -> Result<(), MemberError> {
     let bad = |what: &str, u: &str| {
         Err(MemberError::Refused(format!(
             "{what} {u:?} is not a valid URL"

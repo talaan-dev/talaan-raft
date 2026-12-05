@@ -22,7 +22,8 @@ All notable changes to this project are documented here. The format follows
   Membership and snapshot gates: a Revoke waits for a committed membership with no pending change, and a
   format-2 snapshot is not built, while any member's release is unknown or older than the minimum given to
   `with_release`. Unknown counts as old. `add_member` refuses a joiner whose release is unknown or older; the
-  HTTP add route reads the joiner's `/raft/status` first. Until a member calls `with_release`, the gate fails
+  HTTP add route checks the joiner's URL, then reads its release from `GET /raft/release`, which takes no
+  credential and exposes only the release string. Revoked members are not asked. Until a member calls `with_release`, the gate fails
   closed, so `add_member` refuses every joiner.
 
 ### Changed

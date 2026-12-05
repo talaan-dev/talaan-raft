@@ -81,6 +81,9 @@ pub fn router_with_body_limit(
             Arc::new(secret.clone()),
             require_bearer,
         ))
+        // Unauthenticated on purpose: the release is the only thing it exposes, and it is read before a
+        // joiner is a member, so no credential can be sent to it.
+        .route("/raft/release", axum::routing::get(release))
         .route_layer(axum::middleware::from_fn_with_state(
             access.clone(),
             crate::access::refuse_revoked,
@@ -89,7 +92,7 @@ pub fn router_with_body_limit(
             raft,
             secret,
             access,
-            client: reqwest::Client::new(),
+            client: crate::release_client(None).expect("a client without a CA always builds"),
         }))
         .layer(DefaultBodyLimit::max(SMALL_BODY_LIMIT))
 }
@@ -204,14 +207,21 @@ fn membership(r: Result<crate::Status, crate::MemberError>) -> Response {
     }
 }
 
+async fn release(State(s): State<Arc<Srv>>) -> Json<Option<String>> {
+    Json(s.access.own_release().map(str::to_string))
+}
+
 async fn add_member(State(s): State<Arc<Srv>>, h: HeaderMap, body: Bytes) -> Response {
     let b: AddMember = match parse(&s, &h, &body) {
         Ok(b) => b,
         Err(r) => return r,
     };
-    // The joiner's release is read before it can join (design 2.11). A joiner that cannot be asked
-    // counts as old, and the add is refused.
-    let release = crate::fetch_release(&s.client, &s.secret, &b.member.raft_url).await;
+    // The joiner's URL is checked before anything is sent to it. Its release is read before it can
+    // join (design 2.11); a joiner that cannot be asked counts as old, and the add is refused.
+    if let Err(e) = crate::check_member(&b.member) {
+        return membership(Err::<crate::Status, _>(e));
+    }
+    let release = crate::fetch_release(&s.client, &b.member.raft_url).await;
     s.access.observe_release(b.id, release);
     membership(crate::add_member(&s.raft, &s.access, b.id, b.member, b.voter).await)
 }

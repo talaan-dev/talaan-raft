@@ -164,4 +164,49 @@ mod tests {
             "session ids are not stored"
         );
     }
+
+    fn san_fixture(name: &str) -> CertificateDer<'static> {
+        let path = format!(
+            "{}/tests/fixtures/certs/san/{name}.pem",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        CertificateDer::from_pem_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_certificate_with_any_other_san_shape_is_refused() {
+        // Two URIs, a URI with a DNS name, the same URI twice, and no SAN at all: each is refused.
+        for name in ["two_uri", "uri_and_dns", "dup_uri", "no_san"] {
+            assert!(
+                peer_identity(C, &san_fixture(name)).is_err(),
+                "{name} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn bytes_that_are_not_a_certificate_fail_closed() {
+        let junk = CertificateDer::from(vec![0x30, 0x03, 0x02, 0x01, 0x00]);
+        let err = peer_identity(C, &junk).unwrap_err();
+        assert!(err.contains("not X.509"), "{err}");
+    }
+
+    #[test]
+    fn not_after_is_the_certificate_expiry() {
+        // The fixture is valid for about a century from its creation; the value must be that, not a
+        // placeholder that would make every identity look expired or valid.
+        let leaf =
+            CertificateDer::from_pem_slice(include_bytes!("../tests/fixtures/certs/member7.pem"))
+                .unwrap();
+        let id = peer_identity(C, &leaf).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert!(
+            id.not_after > now + 99 * 365 * 86_400,
+            "not_after {} is not the expiry",
+            id.not_after
+        );
+    }
 }

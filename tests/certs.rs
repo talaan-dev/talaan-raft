@@ -20,8 +20,8 @@ use rustls::{HandshakeKind, RootCertStore, ServerConfig};
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use talaan_core::Directory;
 use talaan_raft::tls::{self, PeerIdentity};
@@ -177,7 +177,8 @@ async fn single_member(tmp: &Path) -> (Arc<Directory>, TalaanRaft, Arc<Access>) 
 
 /// Serve the Raft routers over TLS. Each connection gets the identity of its client certificate as a
 /// request extension, as the server binary does. Returns the address and the number of connections.
-async fn serve_tls(app: axum::Router) -> (SocketAddr, Arc<AtomicUsize>) {
+/// With `expired`, every connection's identity is taken as already expired.
+async fn serve_tls(app: axum::Router, expired: bool) -> (SocketAddr, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let acceptor = TlsAcceptor::from(Arc::new(raft_listener_config()));
@@ -200,6 +201,10 @@ async fn serve_tls(app: axum::Router) -> (SocketAddr, Arc<AtomicUsize>) {
                 let svc = match leaf {
                     Some(leaf) => {
                         let peer: PeerIdentity = tls::peer_identity(CLUSTER, &leaf).unwrap();
+                        let peer = PeerIdentity {
+                            not_after: if expired { 1 } else { peer.not_after },
+                            ..peer
+                        };
                         app.layer(Extension(peer))
                     }
                     None => app,
@@ -220,7 +225,7 @@ async fn a_revoke_applied_mid_connection_refuses_the_next_request() {
     let app = talaan_raft::http::router(raft.clone(), SECRET.into(), access.clone()).merge(
         talaan_raft::forward::router(dir, SECRET.into(), access.clone()),
     );
-    let (addr, accepted) = serve_tls(app).await;
+    let (addr, accepted) = serve_tls(app, false).await;
 
     // Member 7 is a member of the cluster; its certificate is the one the client presents.
     let identity = [fixture("member7.key"), fixture("member7.pem")].concat();
@@ -270,10 +275,167 @@ async fn a_revoke_applied_mid_connection_refuses_the_next_request() {
         403,
         "the forward route refuses a removed member too"
     );
+    // The other Raft routes are behind the same check, so a removed member is refused before any
+    // body is read or handler runs.
+    for route in ["append", "vote", "prevote", "snapshot"] {
+        let r = client
+            .post(format!("https://localhost:{}/raft/{route}", addr.port()))
+            .bearer_auth(SECRET)
+            .body("{}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403, "/raft/{route} refuses a removed member");
+    }
     assert_eq!(
         accepted.load(Ordering::SeqCst),
         1,
-        "both requests used one connection"
+        "every request used one connection"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_expired_identity_is_refused_on_a_live_connection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_dir, raft, access) = single_member(tmp.path()).await;
+    let app = talaan_raft::http::router(raft, SECRET.into(), access);
+    let (addr, accepted) = serve_tls(app, true).await;
+    let identity = [fixture("member7.key"), fixture("member7.pem")].concat();
+    let client = reqwest::Client::builder()
+        .tls_certs_only([reqwest::Certificate::from_pem(&fixture("root.pem")).unwrap()])
+        .identity(reqwest::Identity::from_pem(&identity).unwrap())
+        .build()
+        .unwrap();
+    let url = format!("https://localhost:{}/raft/status", addr.port());
+    for _ in 0..2 {
+        let r = client.get(&url).bearer_auth(SECRET).send().await.unwrap();
+        assert_eq!(
+            r.status(),
+            401,
+            "an expired identity is refused, on the same connection"
+        );
+    }
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+}
+
+/// A server that records the head of every request it gets. With `redirect_to`, it answers every
+/// request with a 302 to that URL; otherwise with a 200 and body `null`.
+async fn recording_server(redirect_to: Option<String>) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                if tcp.read_exact(&mut byte).await.is_err() {
+                    break;
+                }
+                head.push(byte[0]);
+            }
+            log.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&head).into_owned());
+            let reply = match &redirect_to {
+                Some(to) => format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                None => "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull".to_string(),
+            };
+            let _ = tcp.write_all(reply.as_bytes()).await;
+        }
+    });
+    (url, seen)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn joining_never_sends_the_cluster_secret_to_the_joiner_url() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, raft, access) = single_member(tmp.path()).await;
+    // The joiner's URL redirects to a second server. Neither server may see the cluster secret, and
+    // the redirect must not be followed.
+    let (hop, hop_seen) = recording_server(None).await;
+    let (joiner, joiner_seen) = recording_server(Some(hop)).await;
+    let (bad_scheme_host, bad_seen) = recording_server(None).await;
+    let app = talaan_raft::http::router(raft, SECRET.into(), access.clone())
+        .merge(talaan_raft::forward::router(dir, SECRET.into(), access));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let http = reqwest::Client::new();
+    let add = |url: &str| {
+        http.post(format!("{base}/raft/members"))
+            .bearer_auth(SECRET)
+            .json(&serde_json::json!({
+                "id": 9,
+                "member": { "raft_url": url, "ldap_url": "ldap://j:389", "api_url": "" }
+            }))
+            .send()
+    };
+
+    let r = add(&joiner).await.unwrap();
+    assert_eq!(
+        r.status(),
+        422,
+        "a joiner that reports no release is refused"
+    );
+    assert!(r.text().await.unwrap().contains("reports no release"));
+    assert!(
+        !joiner_seen.lock().unwrap().is_empty(),
+        "the release was read, without credentials"
+    );
+    assert!(
+        hop_seen.lock().unwrap().is_empty(),
+        "a redirect is not followed"
+    );
+    for head in joiner_seen.lock().unwrap().iter() {
+        assert!(
+            !head.to_ascii_lowercase().contains("authorization"),
+            "{head}"
+        );
+    }
+
+    // A URL that fails the member check is refused before anything is sent to it.
+    let r = add(&format!(
+        "ftp://{}",
+        bad_scheme_host.trim_start_matches("http://")
+    ))
+    .await
+    .unwrap();
+    assert_eq!(r.status(), 422);
+    assert!(r.text().await.unwrap().contains("not a valid URL"));
+    assert!(
+        bad_seen.lock().unwrap().is_empty(),
+        "no request before the URL is checked"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn release_polls_skip_a_revoked_member() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_dir, raft, access) = single_member(tmp.path()).await;
+    let (url, seen) = recording_server(None).await;
+    // Member 7 is in the committed membership, then revoked.
+    let member = Member {
+        raft_url: url,
+        ldap_url: "ldap://m7:389".into(),
+        api_url: String::new(),
+    };
+    raft.add_learner(7, member, false).await.unwrap();
+    access.observe_release(7, Some("0.7.0".into()));
+    talaan_raft::revoke_member(&raft, &access, 7).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let baseline = seen.lock().unwrap().len();
+    let client = talaan_raft::release_client(None).unwrap();
+    talaan_raft::poll_releases(&raft, &access, &client).await;
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        baseline,
+        "no request reaches a revoked member, not even a release read"
     );
 }
 

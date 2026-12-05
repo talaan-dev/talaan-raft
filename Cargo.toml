@@ -9,6 +9,7 @@ homepage = "https://talaan-dev.github.io/"
 categories = ["database", "network-programming"]
 repository = "https://github.com/talaan-dev/talaan-raft"
 readme = "README.md"
+exclude = ["tests/fixtures/**", "testdata/**"]
 keywords = ["ldap", "directory", "talaan", "raft", "cluster"]
 
 [dependencies]
