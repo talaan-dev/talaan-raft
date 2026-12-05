@@ -1,0 +1,101 @@
+// Temporary capture test (NOT committed): run on the v0.6.0 tree to record 0.7.1 bytes.
+use redb::{ReadableDatabase, ReadableTable, TableDefinition};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use talaan_core::{Directory, Entry, Principal};
+use talaan_raft::{Cluster, Member, local::LocalNetwork};
+
+const LOG: TableDefinition<u64, &[u8]> = TableDefinition::new("log");
+const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+const SUFFIX: &str = "dc=example,dc=org";
+
+fn member(id: u64) -> Member {
+    Member {
+        raft_url: format!("local://{id}"),
+        ldap_url: format!("ldap://n{id}:389"),
+        api_url: format!("http://n{id}:8080"),
+    }
+}
+
+fn write(path: &PathBuf, name: &str, bytes: &[u8]) {
+    std::fs::write(path.join(name), bytes).unwrap();
+}
+
+#[tokio::test]
+async fn capture() {
+    let out = PathBuf::from(std::env::var("CAPTURE_DIR").unwrap());
+    std::fs::create_dir_all(&out).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().to_path_buf();
+    let net = LocalNetwork::default();
+    let store = talaan_store_redb::RedbStore::open(&data.join("talaan.redb")).unwrap();
+    let cluster = Cluster::new(1);
+    let dir = Arc::new(
+        Directory::new(Arc::new(store), vec![], SUFFIX, "cn=admin,dc=example,dc=org", "pw")
+            .unwrap()
+            .with_consensus(cluster.consensus()),
+    );
+    let raft = cluster.start(dir.clone(), &data, net.clone()).await.unwrap();
+    net.add(1, raft.clone());
+    cluster.form(BTreeMap::from([(1, member(1))])).await.unwrap();
+    {
+        let d = dir.clone();
+        for _ in 0..200 {
+            let d2 = d.clone();
+            if tokio::task::spawn_blocking(move || d2.bootstrap(&[SUFFIX.to_string()])).await.unwrap().is_ok() { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+    let who = Principal::Admin("cn=test".into());
+    let d = dir.clone();
+    let w = move |e: Entry| {
+        let d = d.clone();
+        let who = who.clone();
+        async move { tokio::task::spawn_blocking(move || d.add(&who, e)).await.unwrap() }
+    };
+    let person = |uid: &str| {
+        Entry::new(format!("uid={uid},ou=people,{SUFFIX}"))
+            .with("objectClass", &["top", "inetOrgPerson"])
+            .with("uid", &[uid])
+            .with("cn", &[uid])
+            .with("sn", &[uid])
+    };
+    let ou = Entry::new(format!("ou=people,{SUFFIX}")).with("objectClass", &["top", "organizationalUnit"]).with("ou", &["people"]);
+    let mut last = None;
+    for _ in 0..200 {
+        match w(ou.clone()).await { Ok(_) => { last = None; break; } Err(talaan_core::DirError::AlreadyExists) => { last = None; break; } Err(e) => last = Some(format!("{e:?}")) }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(last.is_none(), "ou: {last:?}");
+    w(person("a").with("jpegPhoto", &["AAEC/w=="])).await.unwrap();
+    w(person("b")).await.unwrap();
+    let d2 = dir.clone();
+    tokio::task::spawn_blocking(move || d2.delete(&Principal::Admin("cn=test".into()), &format!("uid=b,ou=people,{SUFFIX}")))
+        .await
+        .unwrap()
+        .unwrap();
+    let status = talaan_raft::status(&raft);
+    write(&out, "status_v071.json", serde_json::to_string(&status).unwrap().as_bytes());
+    raft.trigger().snapshot().await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let snap = raft.get_snapshot().await.unwrap().expect("snapshot");
+    write(&out, "snapshot_data_v071.json", snap.snapshot.get_ref());
+    raft.shutdown().await.unwrap();
+    drop(raft);
+    drop(dir);
+    drop(cluster);
+    let db = redb::Database::open(data.join("raft.redb")).unwrap();
+    let tx = db.begin_read().unwrap();
+    let log = tx.open_table(LOG).unwrap();
+    for row in log.iter().unwrap() {
+        let (k, v) = row.unwrap();
+        write(&out, &format!("log_{:03}_v071.json", k.value()), v.value());
+    }
+    let meta = tx.open_table(META).unwrap();
+    for name in ["vote", "committed", "applied", "snapshot", "member_id", "purged"] {
+        if let Some(v) = meta.get(name).unwrap() {
+            write(&out, &format!("meta_{name}_v071.json"), v.value());
+        }
+    }
+}

@@ -87,7 +87,7 @@ async fn raft_moves_to_its_own_port() {
             .start(dir.clone(), t.path(), HttpNetwork::new(SECRET.into()))
             .await
             .unwrap();
-        let app = talaan_raft::http::router(raft.clone(), SECRET.into());
+        let app = talaan_raft::http::router(raft.clone(), SECRET.into(), cluster.access());
         // The new port: Raft only.
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let raft_url = format!("http://{}", l.local_addr().unwrap());

@@ -1,0 +1,1 @@
+{"log_id":{"leader_id":1,"index":7},"payload":{"Normal":[{"at_ms":1796478375969,"actor":"cn=test","dn":"uid=b,ou=people,dc=example,dc=org","kind":"deleted","entry":null,"from":null}]}}

@@ -9,6 +9,7 @@ homepage = "https://talaan-dev.github.io/"
 categories = ["database", "network-programming"]
 repository = "https://github.com/talaan-dev/talaan-raft"
 readme = "README.md"
+exclude = ["tests/fixtures/**", "testdata/**"]
 keywords = ["ldap", "directory", "talaan", "raft", "cluster"]
 
 [dependencies]
@@ -21,6 +22,8 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "
 futures-util = "0.3"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json"] }
+rustls = { version = "0.23.46", default-features = false, features = ["std", "aws_lc_rs"] }
+x509-parser = "0.18.1"
 tracing = "0.1.44"
 
 [dev-dependencies]
@@ -29,4 +32,6 @@ tempfile = "3.27.0"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 openraft = { version = "0.10.1", default-features = false, features = ["tokio-rt", "serde", "type-alias"] }
 serde_json = "1.0.154"
-tokio = { version = "1.54.1", features = ["net"] }
+tokio = { version = "1.54.1", features = ["net", "test-util"] }
+tokio-rustls = "0.26.6"
+hyper-util = { version = "0.1", features = ["server-auto", "tokio"] }

@@ -105,8 +105,9 @@ async fn cluster(tmp: &[tempfile::TempDir]) -> (Vec<Node>, usize) {
             .start(dir.clone(), t.path(), HttpNetwork::new(SECRET.into()))
             .await
             .unwrap();
-        let app = talaan_raft::http::router(raft.clone(), SECRET.into())
-            .merge(talaan_raft::forward::router(dir.clone(), SECRET.into()));
+        let app = talaan_raft::http::router(raft.clone(), SECRET.into(), cl.access()).merge(
+            talaan_raft::forward::router(dir.clone(), SECRET.into(), cl.access()),
+        );
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         members.insert(
             id,

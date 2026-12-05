@@ -1,6 +1,7 @@
 //! The Raft log (its own redb file) and the state machine (Talaan's `Directory`).
 
-use crate::TypeConfig;
+use crate::access::Access;
+use crate::{Entry, TypeConfig};
 use futures_util::{Stream, TryStreamExt};
 use openraft::alias::{EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf};
 use openraft::entry::RaftEntry;
@@ -11,6 +12,7 @@ use openraft::storage::{
 use openraft::{EntryPayload, OptionalSend};
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::collections::BTreeSet;
 use std::fmt::Debug;
 use std::io::{self, Cursor};
 use std::ops::RangeBounds;
@@ -209,6 +211,9 @@ struct Applied {
     membership: StoredMembershipOf<TypeConfig>,
     /// The directory's head seq right after `log_id` was applied.
     head: u64,
+    /// Members removed by a committed Revoke. Written with `log_id`, so the two always agree.
+    #[serde(default)]
+    revoked: BTreeSet<u64>,
 }
 
 /// A snapshot is the event log up to `head`; the log is append-only, so it can be re-read later.
@@ -216,6 +221,8 @@ struct Applied {
 struct SnapshotRecord {
     meta: SnapshotMetaOf<TypeConfig>,
     head: u64,
+    #[serde(default)]
+    revoked: BTreeSet<u64>,
 }
 
 /// Written to raft.redb before a snapshot's events go into the directory, removed once
@@ -227,6 +234,9 @@ struct Installing {
     /// The directory's head before the install, and what it is once the snapshot is in.
     from_head: u64,
     target_head: u64,
+    /// The revoked set the snapshot carries, recorded once the install finishes.
+    #[serde(default)]
+    revoked: BTreeSet<u64>,
 }
 
 /// Test hook: fail an install after its events are stored and before it is recorded, as a
@@ -234,16 +244,42 @@ struct Installing {
 #[cfg(test)]
 static FAIL_AFTER_IMPORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The snapshot body. Format 1 is the 0.7.1 shape, byte for byte: no `format` or `revoked` key.
+/// Format 2 is written only once a Revoke has committed (and the version gate passed).
 #[derive(Serialize, Deserialize)]
 struct SnapshotData {
     head: u64,
     events: Vec<DirectoryEvent>,
+    #[serde(default = "format_one", skip_serializing_if = "is_format_one")]
+    format: u32,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    revoked: BTreeSet<u64>,
+}
+
+fn format_one() -> u32 {
+    1
+}
+
+fn is_format_one(format: &u32) -> bool {
+    *format == 1
+}
+
+/// The formats this member reads. A newer one is refused, not guessed at.
+fn check_format(format: u32) -> io::Result<()> {
+    if (1..=2).contains(&format) {
+        Ok(())
+    } else {
+        Err(ioe(format!(
+            "snapshot format {format} is not one this member reads"
+        )))
+    }
 }
 
 #[derive(Clone)]
 pub struct StateMachine {
     db: Arc<Database>,
     dir: Arc<Directory>,
+    access: Arc<Access>,
 }
 
 fn head(dir: &Directory) -> io::Result<u64> {
@@ -274,6 +310,7 @@ pub(crate) fn open(
     path: &Path,
     dir: Arc<Directory>,
     id: u64,
+    access: Arc<Access>,
 ) -> Result<(LogStore, StateMachine), String> {
     let db = Arc::new(Database::create(path).map_err(|e| e.to_string())?);
     // This Raft state belongs to one member id. Starting it under another (a changed
@@ -293,8 +330,13 @@ pub(crate) fn open(
     let sm = StateMachine {
         db: db.clone(),
         dir,
+        access: access.clone(),
     };
     sm.recover(id).map_err(|e| e.to_string())?;
+    let a: Applied = get_meta(&db, "applied")
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    access.replace_revoked(a.revoked);
     Ok((LogStore { db }, sm))
 }
 
@@ -306,7 +348,7 @@ impl StateMachine {
             let now = head(&self.dir)?;
             if now == m.target_head {
                 // The snapshot's events are all in: record what the install would have.
-                self.finish_install(&m.meta, now)?;
+                self.finish_install(&m.meta, now, m.revoked)?;
                 return Ok(());
             }
             if now != m.from_head {
@@ -338,7 +380,8 @@ impl StateMachine {
             Some(v) => serde_json::from_slice(v.value()).map_err(ioe)?,
             None => return Err(ioe("directory is ahead of the Raft log; refusing to start")),
         };
-        if !matches!(e.payload, EntryPayload::Normal(_)) || now < a.head {
+        // A Revoke moves no directory event, so only an Events entry can be one ahead of the directory.
+        if !matches!(e.payload, EntryPayload::Normal(Entry::Events(_))) || now < a.head {
             return Err(ioe("directory and Raft state disagree; refusing to start"));
         }
         a.log_id = Some(e.log_id());
@@ -366,6 +409,8 @@ impl StateMachine {
         let data = SnapshotData {
             head: rec.head,
             events: self.events_upto(rec.head)?,
+            format: if rec.revoked.is_empty() { 1 } else { 2 },
+            revoked: rec.revoked.clone(),
         };
         Ok(SnapshotOf::<TypeConfig, Cursor<Vec<u8>>> {
             meta: rec.meta.clone(),
@@ -401,6 +446,8 @@ impl StateMachine {
         snapshot: Cursor<Vec<u8>>,
     ) -> io::Result<()> {
         let data: SnapshotData = serde_json::from_slice(snapshot.get_ref()).map_err(ioe)?;
+        check_format(data.format)?;
+        let data_revoked = data.revoked.clone();
         let have = head(&self.dir)?;
         if have > data.head {
             return Err(ioe("snapshot is older than this member's directory"));
@@ -428,6 +475,7 @@ impl StateMachine {
                 meta: meta.clone(),
                 from_head: have,
                 target_head,
+                revoked: data_revoked.clone(),
             },
         )?;
         // All or nothing (talaan-core `replicate_batch`, with an atomic store): a member that
@@ -453,20 +501,27 @@ impl StateMachine {
                 "snapshot install left the directory at head {now}, expected {target_head}"
             )));
         }
-        self.finish_install(&meta, now)
+        self.finish_install(&meta, now, data_revoked)
     }
 
     /// Record an installed snapshot (`Applied`, the snapshot record) and drop the marker, in one
     /// write: a member that stops here finds either the marker or the finished install.
-    fn finish_install(&self, meta: &SnapshotMetaOf<TypeConfig>, now: u64) -> io::Result<()> {
+    fn finish_install(
+        &self,
+        meta: &SnapshotMetaOf<TypeConfig>,
+        now: u64,
+        revoked: BTreeSet<u64>,
+    ) -> io::Result<()> {
         let a = Applied {
             log_id: meta.last_log_id,
             membership: meta.last_membership.clone(),
             head: now,
+            revoked: revoked.clone(),
         };
         let rec = SnapshotRecord {
             meta: meta.clone(),
             head: now,
+            revoked: revoked.clone(),
         };
         let tx = self.db.begin_write().map_err(ioe)?;
         {
@@ -480,7 +535,9 @@ impl StateMachine {
             .map_err(ioe)?;
             t.remove("installing").map_err(ioe)?;
         }
-        tx.commit().map_err(ioe)
+        tx.commit().map_err(ioe)?;
+        self.access.replace_revoked(revoked);
+        Ok(())
     }
 
     fn clear_installing(&self) -> io::Result<()> {
@@ -500,6 +557,7 @@ impl StateMachine {
                 last_membership: a.membership,
             },
             head: a.head,
+            revoked: a.revoked.clone(),
         };
         let snap = self.snapshot_of(&rec)?;
         // Builds run beside installs: never replace a newer snapshot record (one a concurrent
@@ -545,11 +603,17 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         let mut a: Applied = off(move || Ok(get_meta(&db, "applied")?.unwrap_or_default())).await?;
         while let Some((entry, responder)) = entries.try_next().await? {
             let log_id = entry.log_id();
+            let mut revoked = None;
             let out = match entry.payload {
                 EntryPayload::Blank => vec![],
-                EntryPayload::Normal(batch) => {
+                EntryPayload::Normal(Entry::Events(batch)) => {
                     let dir = self.dir.clone();
                     blocking(move || dir.apply_committed(batch.0)).await?
+                }
+                EntryPayload::Normal(Entry::Revoke(r)) => {
+                    a.revoked.insert(r.revoke);
+                    revoked = Some(r.revoke);
+                    vec![]
                 }
                 EntryPayload::Membership(m) => {
                     a.membership = StoredMembershipOf::<TypeConfig>::new(Some(log_id), m);
@@ -564,11 +628,39 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                 Ok(rec)
             })
             .await?;
+            // Only after the record above: a crash in between replays the Revoke, and inserting twice is a no-op.
+            if let Some(id) = revoked {
+                self.access.add_revoked(id);
+            }
             if let Some(r) = responder {
                 r.send(out);
             }
         }
         Ok(())
+    }
+
+    async fn try_create_snapshot_builder(&mut self, force: bool) -> Option<Self::SnapshotBuilder> {
+        // A forced build (a follower needs a snapshot now) always runs. A policy build waits when a
+        // Revoke is in the snapshot and a member may be too old to read format 2 (design 2.11).
+        if !force {
+            let db = self.db.clone();
+            let a: Applied =
+                match off(move || Ok(get_meta(&db, "applied")?.unwrap_or_default())).await {
+                    Ok(a) => a,
+                    Err(_) => return None,
+                };
+            if !a.revoked.is_empty()
+                && !self
+                    .access
+                    .release_ok(a.membership.membership().nodes().map(|(id, _)| *id))
+            {
+                tracing::warn!(
+                    "snapshot deferred: the version gate does not pass (a member's release is unknown or old)"
+                );
+                return None;
+            }
+        }
+        Some(self.clone())
     }
 
     async fn get_snapshot_builder(&mut self) -> Self::SnapshotBuilder {
@@ -637,7 +729,15 @@ mod install_tests {
     }
 
     fn bytes(head: u64, events: Vec<DirectoryEvent>) -> Cursor<Vec<u8>> {
-        Cursor::new(serde_json::to_vec(&SnapshotData { head, events }).unwrap())
+        Cursor::new(
+            serde_json::to_vec(&SnapshotData {
+                head,
+                events,
+                format: 1,
+                revoked: BTreeSet::new(),
+            })
+            .unwrap(),
+        )
     }
 
     fn marker(sm: &StateMachine) -> Option<Installing> {
@@ -649,7 +749,13 @@ mod install_tests {
         let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let t = tempfile::tempdir().unwrap();
         let d = dir(t.path());
-        let (_, sm) = open(&t.path().join("raft.redb"), d.clone(), 1).unwrap();
+        let (_, sm) = open(
+            &t.path().join("raft.redb"),
+            d.clone(),
+            1,
+            Arc::new(Access::new(1)),
+        )
+        .unwrap();
         let (head, evs) = snapshot();
 
         FAIL_AFTER_IMPORT.store(true, Ordering::SeqCst);
@@ -660,7 +766,13 @@ mod install_tests {
         assert!(marker(&sm).is_some(), "but the install isn't recorded");
 
         drop(sm);
-        let (_, sm) = open(&t.path().join("raft.redb"), d.clone(), 1).expect("restarts");
+        let (_, sm) = open(
+            &t.path().join("raft.redb"),
+            d.clone(),
+            1,
+            Arc::new(Access::new(1)),
+        )
+        .expect("restarts");
         assert!(marker(&sm).is_none());
         let a: Applied = get_meta(&sm.db, "applied").unwrap().unwrap();
         assert_eq!(a.head, head, "recorded as installed");
@@ -673,7 +785,13 @@ mod install_tests {
         let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let t = tempfile::tempdir().unwrap();
         let d = dir(t.path());
-        let (_, sm) = open(&t.path().join("raft.redb"), d.clone(), 1).unwrap();
+        let (_, sm) = open(
+            &t.path().join("raft.redb"),
+            d.clone(),
+            1,
+            Arc::new(Access::new(1)),
+        )
+        .unwrap();
         let (head, evs) = snapshot();
         // The same event twice: the store takes the first and refuses the second.
         let bad = vec![evs[0].clone(), evs[0].clone()];
@@ -682,7 +800,12 @@ mod install_tests {
                 .is_err()
         );
         drop(sm);
-        let reopened = open(&t.path().join("raft.redb"), d.clone(), 1);
+        let reopened = open(
+            &t.path().join("raft.redb"),
+            d.clone(),
+            1,
+            Arc::new(Access::new(1)),
+        );
         if d.store().head().unwrap() == 0 {
             // An atomic store (`import_batch` in one transaction): nothing went in, so the
             // marker is gone and the member restarts; the leader sends the snapshot again.
@@ -708,6 +831,7 @@ mod install_tests {
                 &sm.db,
                 "installing",
                 &Installing {
+                    revoked: BTreeSet::new(),
                     meta: SnapshotMetaOf::<TypeConfig>::default(),
                     from_head: from,
                     target_head: target,
@@ -719,23 +843,46 @@ mod install_tests {
         // None of it went in: forgotten, and the member starts.
         let t = tempfile::tempdir().unwrap();
         let d = dir(t.path());
-        let (_, sm) = open(&t.path().join("raft.redb"), d.clone(), 1).unwrap();
+        let (_, sm) = open(
+            &t.path().join("raft.redb"),
+            d.clone(),
+            1,
+            Arc::new(Access::new(1)),
+        )
+        .unwrap();
         mark(&sm, 0, head);
         drop(sm);
-        let (_, sm) = open(&t.path().join("raft.redb"), d.clone(), 1).expect("starts");
+        let (_, sm) = open(
+            &t.path().join("raft.redb"),
+            d.clone(),
+            1,
+            Arc::new(Access::new(1)),
+        )
+        .expect("starts");
         assert!(marker(&sm).is_none(), "forgotten");
         assert_eq!(d.store().head().unwrap(), 0);
 
         // Part of it went in (a store that imports one by one): refuses, and says what to do.
         let t = tempfile::tempdir().unwrap();
         let d = dir(t.path());
-        let (_, sm) = open(&t.path().join("raft.redb"), d.clone(), 1).unwrap();
+        let (_, sm) = open(
+            &t.path().join("raft.redb"),
+            d.clone(),
+            1,
+            Arc::new(Access::new(1)),
+        )
+        .unwrap();
         mark(&sm, 0, head);
         d.store().import(&evs[0]).unwrap();
         drop(sm);
-        let e = open(&t.path().join("raft.redb"), d.clone(), 1)
-            .err()
-            .expect("refuses");
+        let e = open(
+            &t.path().join("raft.redb"),
+            d.clone(),
+            1,
+            Arc::new(Access::new(1)),
+        )
+        .err()
+        .expect("refuses");
         assert!(
             e.contains("On a healthy member run `talaan cluster remove 1`"),
             "{e}"
@@ -745,10 +892,22 @@ mod install_tests {
         // An empty install (already at the snapshot's head) interrupted: finished.
         let t = tempfile::tempdir().unwrap();
         let d = dir(t.path());
-        let (_, sm) = open(&t.path().join("raft.redb"), d.clone(), 1).unwrap();
+        let (_, sm) = open(
+            &t.path().join("raft.redb"),
+            d.clone(),
+            1,
+            Arc::new(Access::new(1)),
+        )
+        .unwrap();
         mark(&sm, 0, 0);
         drop(sm);
-        let (_, sm) = open(&t.path().join("raft.redb"), d.clone(), 1).expect("starts");
+        let (_, sm) = open(
+            &t.path().join("raft.redb"),
+            d.clone(),
+            1,
+            Arc::new(Access::new(1)),
+        )
+        .expect("starts");
         assert!(marker(&sm).is_none());
     }
 
@@ -763,7 +922,13 @@ mod install_tests {
         ] {
             let t = tempfile::tempdir().unwrap();
             let d = dir(t.path());
-            let (_, sm) = open(&t.path().join("raft.redb"), d.clone(), 1).unwrap();
+            let (_, sm) = open(
+                &t.path().join("raft.redb"),
+                d.clone(),
+                1,
+                Arc::new(Access::new(1)),
+            )
+            .unwrap();
             let e = sm
                 .install(SnapshotMetaOf::<TypeConfig>::default(), bytes(head, bad))
                 .unwrap_err();
@@ -778,12 +943,196 @@ mod install_tests {
         let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let t = tempfile::tempdir().unwrap();
         let d = dir(t.path());
-        let (_, sm) = open(&t.path().join("raft.redb"), d.clone(), 1).unwrap();
+        let (_, sm) = open(
+            &t.path().join("raft.redb"),
+            d.clone(),
+            1,
+            Arc::new(Access::new(1)),
+        )
+        .unwrap();
         let (head, evs) = snapshot();
         sm.install(SnapshotMetaOf::<TypeConfig>::default(), bytes(head, evs))
             .unwrap();
         assert!(marker(&sm).is_none());
         let a: Applied = get_meta(&sm.db, "applied").unwrap().unwrap();
         assert_eq!(a.head, head);
+    }
+}
+
+#[cfg(test)]
+mod golden {
+    //! Bytes a 0.7.1 member wrote, captured from the v0.6.0 tag with openraft 0.10.2 (see
+    //! testdata/v0.6.0/README.md). Rev 5 must read them and write the same bytes for the same content.
+    use super::*;
+    use crate::Revoke;
+    use openraft::alias::EntryOf;
+
+    openraft::declare_raft_types!(
+        /// The 0.7.1 type config: the entry payload is a bare Batch.
+        OldTypeConfig:
+            D = crate::Batch,
+            R = Vec<DirectoryEvent>,
+            Node = crate::Member,
+            LeaderId = openraft::impls::leader_id_std::LeaderId<Self::Term, Self::NodeId>,
+    );
+
+    type OldEntry = EntryOf<OldTypeConfig>;
+
+    const LOG_ENTRIES: [&[u8]; 8] = [
+        include_bytes!("../testdata/v0.6.0/log_000_v071.json"),
+        include_bytes!("../testdata/v0.6.0/log_001_v071.json"),
+        include_bytes!("../testdata/v0.6.0/log_002_v071.json"),
+        include_bytes!("../testdata/v0.6.0/log_003_v071.json"),
+        include_bytes!("../testdata/v0.6.0/log_004_v071.json"),
+        include_bytes!("../testdata/v0.6.0/log_005_v071.json"),
+        include_bytes!("../testdata/v0.6.0/log_006_v071.json"),
+        include_bytes!("../testdata/v0.6.0/log_007_v071.json"),
+    ];
+
+    #[test]
+    fn golden_log_entries_decode_and_reencode_to_the_same_bytes() {
+        for bytes in LOG_ENTRIES {
+            let e: EntryOf<TypeConfig> = serde_json::from_slice(bytes).unwrap();
+            assert_eq!(serde_json::to_vec(&e).unwrap(), bytes);
+        }
+        let normal = serde_json::from_slice::<EntryOf<TypeConfig>>(LOG_ENTRIES[2]).unwrap();
+        assert!(matches!(
+            normal.payload,
+            EntryPayload::Normal(Entry::Events(_))
+        ));
+    }
+
+    #[test]
+    fn new_events_entries_decode_with_the_071_payload_type() {
+        // Encode a 0.7.1 batch with the current type, then read those bytes with the 0.7.1 type:
+        // the decoded batch must be the same.
+        for bytes in LOG_ENTRIES {
+            let e: EntryOf<TypeConfig> = serde_json::from_slice(bytes).unwrap();
+            let EntryPayload::Normal(Entry::Events(batch)) = &e.payload else {
+                continue;
+            };
+            let encoded = serde_json::to_vec(&e).unwrap();
+            let old: OldEntry = serde_json::from_slice(&encoded).unwrap();
+            let EntryPayload::Normal(old_batch) = old.payload else {
+                panic!("payload changed")
+            };
+            assert_eq!(old_batch, *batch);
+        }
+    }
+
+    #[test]
+    fn revoke_entry_bytes_are_refused_by_the_071_payload_type() {
+        let revoke = br#"{"log_id":{"leader_id":1,"index":8},"payload":{"Normal":{"revoke":7}}}"#;
+        // Written by the current code, byte for byte.
+        let e = EntryOf::<TypeConfig> {
+            log_id: serde_json::from_slice::<EntryOf<TypeConfig>>(revoke)
+                .unwrap()
+                .log_id,
+            payload: EntryPayload::Normal(Entry::Revoke(Revoke { revoke: 7 })),
+        };
+        assert_eq!(serde_json::to_vec(&e).unwrap(), revoke);
+        // A 0.7.1 reader expects a batch array here, so the object is an error, not a skipped entry.
+        assert!(serde_json::from_slice::<OldEntry>(revoke).is_err());
+    }
+
+    #[test]
+    fn golden_snapshot_is_format_one_and_reencodes_to_the_same_bytes() {
+        let bytes = include_bytes!("../testdata/v0.6.0/snapshot_data_v071.json");
+        let data: SnapshotData = serde_json::from_slice(bytes).unwrap();
+        assert_eq!(data.format, 1);
+        assert!(data.revoked.is_empty());
+        assert_eq!(serde_json::to_vec(&data).unwrap(), bytes);
+    }
+
+    #[test]
+    fn format_two_round_trips_and_unknown_formats_are_refused() {
+        let data = SnapshotData {
+            head: 3,
+            events: vec![],
+            format: 2,
+            revoked: BTreeSet::from([7]),
+        };
+        let json = serde_json::to_string(&data).unwrap();
+        assert!(json.contains(r#""format":2"#) && json.contains(r#""revoked":[7]"#));
+        let back: SnapshotData = serde_json::from_str(&json).unwrap();
+        assert_eq!((back.format, back.revoked), (2, BTreeSet::from([7])));
+        assert!(check_format(1).is_ok() && check_format(2).is_ok());
+        assert!(check_format(3).is_err() && check_format(0).is_err());
+    }
+
+    #[test]
+    fn golden_071_status_reads_with_no_release() {
+        let st: crate::Status =
+            serde_json::from_slice(include_bytes!("../testdata/v0.6.0/status_v071.json")).unwrap();
+        assert_eq!((st.id, st.leader), (1, Some(1)));
+        assert_eq!(
+            st.release, None,
+            "a 0.7.1 member reports no release, so the gate counts it as old"
+        );
+    }
+
+    #[test]
+    fn golden_applied_record_reads_with_an_empty_revoked_set() {
+        let a: Applied =
+            serde_json::from_slice(include_bytes!("../testdata/v0.6.0/meta_applied_v071.json"))
+                .unwrap();
+        assert_eq!(a.head, 6);
+        assert!(a.revoked.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod gate_tests {
+    //! A policy snapshot that would carry a Revoke waits for the version gate; a forced one never
+    //! waits. The builder says so with `None`, never with an error (design 2.11).
+    use super::*;
+    use crate::Member;
+    use openraft::Membership;
+    use std::collections::BTreeMap;
+
+    fn member() -> Member {
+        Member {
+            raft_url: "local://x".into(),
+            ldap_url: "ldap://x:389".into(),
+            api_url: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_policy_build_with_a_revoke_waits_for_the_gate() {
+        let t = tempfile::tempdir().unwrap();
+        let store = talaan_store_redb::RedbStore::open(&t.path().join("talaan.redb")).unwrap();
+        let d = Arc::new(
+            Directory::new(Arc::new(store), vec![], "dc=x", "cn=admin,dc=x", "pw").unwrap(),
+        );
+        let access = Arc::new(Access::new(1));
+        access.set_release("0.7.0", "0.7.0");
+        let (_log, mut sm) = open(&t.path().join("raft.redb"), d, 1, access.clone()).unwrap();
+
+        // Committed state: members 1 and 2, and a Revoke of 7 applied.
+        let membership = StoredMembershipOf::<TypeConfig>::new(
+            None,
+            Membership::new(
+                vec![BTreeSet::from([1])],
+                BTreeMap::from([(1, member()), (2, member())]),
+            )
+            .unwrap(),
+        );
+        let applied = Applied {
+            log_id: None,
+            membership,
+            head: 0,
+            revoked: BTreeSet::from([7]),
+        };
+        put_meta(&sm.db, "applied", &applied).unwrap();
+        access.add_revoked(7);
+
+        // Member 2 has reported no release: its format-2 snapshot waits.
+        assert!(sm.try_create_snapshot_builder(false).await.is_none());
+        // A forced build (a follower needs a snapshot now) runs anyway.
+        assert!(sm.try_create_snapshot_builder(true).await.is_some());
+        // Once member 2 is known to be new enough, the policy build runs.
+        access.observe_release(2, Some("0.7.0".into()));
+        assert!(sm.try_create_snapshot_builder(false).await.is_some());
     }
 }

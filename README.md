@@ -47,6 +47,13 @@ TLS on its Raft listener.
 Membership changes (`add_member`, `remove_member`, `set_addresses`) run one at a time on the
 leader, and a follower answers them with the leader (HTTP 409).
 
+Removing a member with `revoke_member` commits a Revoke to the log. Once it commits, every member
+refuses that id: inbound on the Raft routers when the listener is TLS (`tls::server_config` turns
+session resumption off, and `tls::peer_identity` reads the id from the client certificate) and outbound
+sends from every member. `add_member` refuses that id from then on. A Revoke waits until the
+committed membership has no pending change and every member reports a `release` (set with
+`Cluster::with_release`, polled with `poll_releases`) at least the minimum; unknown counts as old.
+
 ## Write forwarding
 
 A write that reaches a follower is sent to the leader over the Raft port (`POST /raft/forward`,
@@ -57,7 +64,9 @@ leader's result, so LDAP and SCIM clients can write through any member:
 let fwd = talaan_raft::forward::HttpForwarder::new(cluster.clone(), secret.clone(), ca_pem)?;
 let dir = Directory::new(/* ... */).with_consensus(cluster.consensus()).with_forwarder(Arc::new(fwd));
 // next to http::router on the Raft listener:
-let app = talaan_raft::http::router(raft, secret.clone()).merge(talaan_raft::forward::router(dir, secret));
+let access = cluster.access();
+let app = talaan_raft::http::router(raft, secret.clone(), access.clone())
+    .merge(talaan_raft::forward::router(dir, secret, access));
 ```
 
 - A retry happens only when the leader certainly did not run the write (the connection was

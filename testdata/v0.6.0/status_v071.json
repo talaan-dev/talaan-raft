@@ -1,0 +1,1 @@
+{"id":1,"state":"Leader","leader":1,"term":1,"last_applied":7,"voters":[1],"members":{"1":{"raft_url":"local://1","ldap_url":"ldap://n1:389","api_url":"http://n1:8080"}}}

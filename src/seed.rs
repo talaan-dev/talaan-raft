@@ -7,7 +7,7 @@
 //! and time travel carry over exactly. It is safe to run again: it continues from wherever the
 //! cluster's log stops, provided that log is a prefix of the source.
 
-use crate::{Batch, Cluster, Member, status};
+use crate::{Batch, Cluster, Entry, Member, status};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 use talaan_core::{EntryStore, PendingEvent};
@@ -102,7 +102,7 @@ pub async fn seed(cluster: &Cluster, me: Member, source: &dyn EntryStore) -> Res
             })
             .collect();
         let applied = raft
-            .client_write(Batch(batch))
+            .client_write(Entry::Events(Batch(batch)))
             .await
             .map_err(|e| format!("replaying changes {}..: {e}", have + 1))?
             .data;

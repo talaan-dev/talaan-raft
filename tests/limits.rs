@@ -18,7 +18,13 @@ async fn serve(app: axum::Router) -> String {
     addr
 }
 
-async fn member(tmp: &tempfile::TempDir) -> (Arc<Directory>, talaan_raft::TalaanRaft) {
+async fn member(
+    tmp: &tempfile::TempDir,
+) -> (
+    Arc<Directory>,
+    talaan_raft::TalaanRaft,
+    Arc<talaan_raft::Access>,
+) {
     let store = talaan_store_redb::RedbStore::open(&tmp.path().join("talaan.redb")).unwrap();
     let cl = Cluster::new(1);
     let dir = Arc::new(
@@ -36,8 +42,9 @@ async fn member(tmp: &tempfile::TempDir) -> (Arc<Directory>, talaan_raft::Talaan
         .start(dir.clone(), tmp.path(), HttpNetwork::new(SECRET.into()))
         .await
         .unwrap();
+    let access = cl.access();
     std::mem::forget(cl);
-    (dir, raft)
+    (dir, raft, access)
 }
 
 /// Sends only the request head, announcing a body of `len` bytes that never comes, and returns
@@ -66,10 +73,10 @@ async fn head_only(addr: &str, path: &str, auth: Option<&str>, len: usize) -> Op
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_secret_is_refused_before_the_body_is_read() {
     let tmp = tempfile::tempdir().unwrap();
-    let (dir, raft) = member(&tmp).await;
+    let (dir, raft, access) = member(&tmp).await;
     let addr = serve(
-        talaan_raft::http::router(raft, SECRET.into())
-            .merge(talaan_raft::forward::router(dir, SECRET.into())),
+        talaan_raft::http::router(raft, SECRET.into(), access.clone())
+            .merge(talaan_raft::forward::router(dir, SECRET.into(), access)),
     )
     .await;
     for path in [
@@ -96,10 +103,15 @@ async fn no_secret_is_refused_before_the_body_is_read() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_route_has_its_own_size_limit() {
     let tmp = tempfile::tempdir().unwrap();
-    let (dir, raft) = member(&tmp).await;
+    let (dir, raft, access) = member(&tmp).await;
     let addr = serve(
-        talaan_raft::http::router_with_body_limit(raft, SECRET.into(), 2 * 1024 * 1024)
-            .merge(talaan_raft::forward::router(dir, SECRET.into())),
+        talaan_raft::http::router_with_body_limit(
+            raft,
+            SECRET.into(),
+            2 * 1024 * 1024,
+            access.clone(),
+        )
+        .merge(talaan_raft::forward::router(dir, SECRET.into(), access)),
     )
     .await;
     let post = |path: &str, n: usize| {

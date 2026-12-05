@@ -2,7 +2,7 @@
 //! authenticated by a shared cluster secret (`Authorization: Bearer <secret>`). Serve it on a
 //! TLS listener, or on a private network only: the secret travels in every request.
 
-use crate::{Member, TalaanRaft, TypeConfig};
+use crate::{Access, Member, TalaanRaft, TypeConfig};
 use axum::{
     Json, Router,
     body::Bytes,
@@ -34,6 +34,9 @@ struct SnapshotBody {
 struct Srv {
     raft: TalaanRaft,
     secret: String,
+    access: Arc<Access>,
+    /// Reads a joiner's release before it is added.
+    client: reqwest::Client,
 }
 
 /// The largest snapshot or AppendEntries batch a member accepts by default. A snapshot is the
@@ -49,13 +52,19 @@ pub const SMALL_BODY_LIMIT: usize = 1024 * 1024;
 
 /// Routes to merge into the server's HTTP listener. Snapshots and AppendEntries batches up to
 /// [`DEFAULT_BODY_LIMIT`]; the rest up to [`SMALL_BODY_LIMIT`]. The cluster secret is checked
-/// from the headers before any body is read.
-pub fn router(raft: TalaanRaft, secret: String) -> Router {
-    router_with_body_limit(raft, secret, DEFAULT_BODY_LIMIT)
+/// from the headers before any body is read. `access` is the member's (`Cluster::access`): a
+/// request whose client certificate names a removed or expired member is refused first.
+pub fn router(raft: TalaanRaft, secret: String, access: Arc<Access>) -> Router {
+    router_with_body_limit(raft, secret, DEFAULT_BODY_LIMIT, access)
 }
 
 /// [`router`] with another limit, in bytes, for snapshots and AppendEntries batches.
-pub fn router_with_body_limit(raft: TalaanRaft, secret: String, limit: usize) -> Router {
+pub fn router_with_body_limit(
+    raft: TalaanRaft,
+    secret: String,
+    limit: usize,
+    access: Arc<Access>,
+) -> Router {
     let big = || DefaultBodyLimit::max(limit);
     Router::new()
         .route("/raft/append", post(append).layer(big()))
@@ -72,7 +81,19 @@ pub fn router_with_body_limit(raft: TalaanRaft, secret: String, limit: usize) ->
             Arc::new(secret.clone()),
             require_bearer,
         ))
-        .with_state(Arc::new(Srv { raft, secret }))
+        // Unauthenticated on purpose: the release is the only thing it exposes, and it is read before a
+        // joiner is a member, so no credential can be sent to it.
+        .route("/raft/release", axum::routing::get(release))
+        .route_layer(axum::middleware::from_fn_with_state(
+            access.clone(),
+            crate::access::refuse_revoked,
+        ))
+        .with_state(Arc::new(Srv {
+            raft,
+            secret,
+            access,
+            client: crate::release_client(None).expect("a client without a CA always builds"),
+        }))
         .layer(DefaultBodyLimit::max(SMALL_BODY_LIMIT))
 }
 
@@ -157,7 +178,9 @@ async fn status(State(s): State<Arc<Srv>>, h: HeaderMap) -> Response {
     if !authorized(&s, &h) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    Json(crate::status(&s.raft)).into_response()
+    let mut st = crate::status(&s.raft);
+    st.release = s.access.own_release().map(str::to_string);
+    Json(st).into_response()
 }
 
 /// `POST /raft/members` body.
@@ -184,12 +207,23 @@ fn membership(r: Result<crate::Status, crate::MemberError>) -> Response {
     }
 }
 
+async fn release(State(s): State<Arc<Srv>>) -> Json<Option<String>> {
+    Json(s.access.own_release().map(str::to_string))
+}
+
 async fn add_member(State(s): State<Arc<Srv>>, h: HeaderMap, body: Bytes) -> Response {
     let b: AddMember = match parse(&s, &h, &body) {
         Ok(b) => b,
         Err(r) => return r,
     };
-    membership(crate::add_member(&s.raft, b.id, b.member, b.voter).await)
+    // The joiner's URL is checked before anything is sent to it. Its release is read before it can
+    // join (design 2.11); a joiner that cannot be asked counts as old, and the add is refused.
+    if let Err(e) = crate::check_member(&b.member) {
+        return membership(Err::<crate::Status, _>(e));
+    }
+    let release = crate::fetch_release(&s.client, &b.member.raft_url).await;
+    s.access.observe_release(b.id, release);
+    membership(crate::add_member(&s.raft, &s.access, b.id, b.member, b.voter).await)
 }
 
 async fn remove_member(

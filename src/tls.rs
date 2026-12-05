@@ -1,0 +1,212 @@
+//! Per-member certificates on the Raft listener (design 2.4): a server config that never resumes
+//! a session, and the identity a verified member certificate carries.
+//!
+//! The listener itself belongs to the server binary. It accepts TLS with [`server_config`], and for
+//! each connection it reads the client leaf with [`peer_identity`] and adds the result as a request
+//! extension. The HTTP routers refuse a revoked or expired identity before any handler runs (see
+//! `access::refuse_revoked`). A plain-HTTP listener has no identity and only the bearer check.
+
+use rustls::ServerConfig;
+use rustls::crypto::aws_lc_rs;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::NoServerSessionStorage;
+use rustls::server::danger::ClientCertVerifier;
+use std::sync::Arc;
+use x509_parser::extensions::GeneralName;
+use x509_parser::prelude::{FromDer, X509Certificate};
+
+/// The member a verified client certificate belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerIdentity {
+    /// The member id from the certificate's URI SAN.
+    pub id: u64,
+    /// The certificate's `notAfter`, in Unix seconds.
+    pub not_after: i64,
+}
+
+/// A server config for the Raft listener. Session resumption is off: a resumed connection would skip
+/// the client certificate check, so every connection performs a full handshake and its identity is
+/// read again. `client_verifier` must require a client certificate (the binary's chain policy).
+pub fn server_config(
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    client_verifier: Arc<dyn ClientCertVerifier>,
+) -> Result<ServerConfig, rustls::Error> {
+    let mut cfg = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()?
+        .with_client_cert_verifier(client_verifier)
+        .with_single_cert(chain, key)?;
+    // Server-side session ids are not stored, and no TLS 1.3 ticket is sent. The ticketer stays
+    // at rustls' default, which never produces tickets.
+    cfg.session_storage = Arc::new(NoServerSessionStorage {});
+    cfg.send_tls13_tickets = 0;
+    cfg.max_tls13_tickets = 0;
+    Ok(cfg)
+}
+
+/// Read a member identity from a verified leaf certificate. It needs exactly one URI SAN of the form
+/// `urn:talaan:<cluster_id>:member:<id>`, where `<id>` is a decimal u64 with no sign and no leading
+/// zeros. Anything else is refused, and the error names the problem.
+pub fn peer_identity(cluster_id: &str, leaf: &CertificateDer<'_>) -> Result<PeerIdentity, String> {
+    let (_, cert) = X509Certificate::from_der(leaf.as_ref())
+        .map_err(|e| format!("client certificate is not X.509: {e}"))?;
+    let san = cert
+        .subject_alternative_name()
+        .map_err(|e| format!("client certificate SAN: {e}"))?
+        .ok_or("client certificate has no subject alternative name")?;
+    let mut uris = san.value.general_names.iter().filter_map(|n| match n {
+        GeneralName::URI(u) => Some(*u),
+        _ => None,
+    });
+    let uri = match (uris.next(), uris.next()) {
+        (Some(u), None) => u,
+        _ => return Err("client certificate needs exactly one URI SAN".into()),
+    };
+    if san.value.general_names.len() != 1 {
+        return Err("client certificate needs exactly one SAN".into());
+    }
+    let id = parse_member_uri(cluster_id, uri)?;
+    Ok(PeerIdentity {
+        id,
+        not_after: cert.validity().not_after.timestamp(),
+    })
+}
+
+/// `urn:talaan:<cluster_id>:member:<id>` to `<id>`.
+fn parse_member_uri(cluster_id: &str, uri: &str) -> Result<u64, String> {
+    let rest = uri
+        .strip_prefix("urn:talaan:")
+        .ok_or_else(|| format!("SAN {uri:?} is not a talaan URN"))?;
+    let rest = rest
+        .strip_prefix(cluster_id)
+        .and_then(|r| r.strip_prefix(":member:"))
+        .ok_or_else(|| format!("SAN {uri:?} is not a member of cluster {cluster_id}"))?;
+    let digits_ok = !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+        && (rest == "0" || !rest.starts_with('0'));
+    if !digits_ok {
+        return Err(format!("SAN {uri:?} has no decimal member id"));
+    }
+    rest.parse()
+        .map_err(|_| format!("SAN {uri:?} has a member id out of range"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::RootCertStore;
+    use rustls::pki_types::pem::PemObject;
+    use rustls::server::WebPkiClientVerifier;
+
+    const C: &str = "6f1c2f5e-8d7a-4c3b-9a21-0e5d7b8c9a10";
+
+    #[test]
+    fn member_uri_parses_only_the_exact_form() {
+        assert_eq!(
+            parse_member_uri(C, &format!("urn:talaan:{C}:member:7")),
+            Ok(7)
+        );
+        assert_eq!(
+            parse_member_uri(C, &format!("urn:talaan:{C}:member:0")),
+            Ok(0)
+        );
+        for bad in [
+            format!("urn:talaan:{C}:member:07"),
+            format!("urn:talaan:{C}:member:+7"),
+            format!("urn:talaan:{C}:member:-7"),
+            format!("urn:talaan:{C}:member:"),
+            format!("urn:talaan:{C}:member:x"),
+            format!("urn:talaan:{C}:operator:7"),
+            format!("urn:talaan:{C}:member:18446744073709551616"),
+            "urn:talaan:other:member:7".to_string(),
+            format!("https://talaan/{C}/member/7"),
+        ] {
+            assert!(parse_member_uri(C, &bad).is_err(), "{bad} must be refused");
+        }
+    }
+
+    #[test]
+    fn leaf_identity_comes_from_the_uri_san() {
+        let leaf =
+            CertificateDer::from_pem_slice(include_bytes!("../tests/fixtures/certs/member7.pem"))
+                .unwrap();
+        let id = peer_identity(C, &leaf).unwrap();
+        assert_eq!(id.id, 7);
+        assert!(
+            id.not_after > 1_900_000_000,
+            "fixture is valid for a long time"
+        );
+        assert!(peer_identity("other-cluster", &leaf).is_err());
+    }
+
+    #[test]
+    fn server_config_turns_resumption_and_tickets_off() {
+        let root =
+            CertificateDer::from_pem_slice(include_bytes!("../tests/fixtures/certs/root.pem"))
+                .unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(root).unwrap();
+        let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
+            .build()
+            .unwrap();
+        let chain = vec![
+            CertificateDer::from_pem_slice(include_bytes!("../tests/fixtures/certs/server.pem"))
+                .unwrap(),
+        ];
+        let key =
+            PrivateKeyDer::from_pem_slice(include_bytes!("../tests/fixtures/certs/server.key"))
+                .unwrap();
+        let cfg = server_config(chain, key, verifier).unwrap();
+        assert_eq!(cfg.send_tls13_tickets, 0);
+        assert_eq!(cfg.max_tls13_tickets, 0);
+        assert!(
+            !cfg.session_storage.can_cache(),
+            "session ids are not stored"
+        );
+    }
+
+    fn san_fixture(name: &str) -> CertificateDer<'static> {
+        let path = format!(
+            "{}/tests/fixtures/certs/san/{name}.pem",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        CertificateDer::from_pem_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_certificate_with_any_other_san_shape_is_refused() {
+        // Two URIs, a URI with a DNS name, the same URI twice, and no SAN at all: each is refused.
+        for name in ["two_uri", "uri_and_dns", "dup_uri", "no_san"] {
+            assert!(
+                peer_identity(C, &san_fixture(name)).is_err(),
+                "{name} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn bytes_that_are_not_a_certificate_fail_closed() {
+        let junk = CertificateDer::from(vec![0x30, 0x03, 0x02, 0x01, 0x00]);
+        let err = peer_identity(C, &junk).unwrap_err();
+        assert!(err.contains("not X.509"), "{err}");
+    }
+
+    #[test]
+    fn not_after_is_the_certificate_expiry() {
+        // The fixture is valid for about a century from its creation; the value must be that, not a
+        // placeholder that would make every identity look expired or valid.
+        let leaf =
+            CertificateDer::from_pem_slice(include_bytes!("../tests/fixtures/certs/member7.pem"))
+                .unwrap();
+        let id = peer_identity(C, &leaf).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert!(
+            id.not_after > now + 99 * 365 * 86_400,
+            "not_after {} is not the expiry",
+            id.not_after
+        );
+    }
+}
