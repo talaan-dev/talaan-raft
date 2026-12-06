@@ -576,9 +576,22 @@ async fn a_three_member_leader_keeps_its_term_while_a_member_installs() {
     .await;
 }
 
-/// Liveness after a leader change: the new leader's stored snapshot was built before the cut, and
-/// the other members have applied the cut. Their replies must not be a snapshot refusal (422), and
-/// a new write must commit on every member within a bound.
+/// The format of a member's stored snapshot (1 when the body has no `format` key, as in 0.7.1).
+async fn stored_format(n: &Node, name: &str) -> u64 {
+    let snap = n
+        .raft
+        .get_snapshot()
+        .await
+        .unwrap()
+        .unwrap_or_else(|| panic!("member {name} has no stored snapshot"));
+    let body: serde_json::Value = serde_json::from_slice(&snap.snapshot.into_inner()).unwrap();
+    body.get("format").and_then(|f| f.as_u64()).unwrap_or(1)
+}
+
+/// Liveness check for a new leader that holds a pre-cut stored snapshot: the other members have
+/// applied the cut, and after the leader change a new write must commit on every member within 20 s.
+/// openraft does not send that snapshot to a member past the cut (progress/entry/mod.rs:268-277);
+/// the snapshot precheck's 422 is the backstop. This test does not observe 422 responses.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_new_leader_with_a_pre_cut_snapshot_does_not_stall_the_cut_members() {
     within(
@@ -623,12 +636,10 @@ async fn a_new_leader_with_a_pre_cut_snapshot_does_not_stall_the_cut_members() {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
 
-            // Precondition: member 2's stored snapshot predates the cut (no format 3 key).
-            let snap = b.raft.get_snapshot().await.unwrap().expect("member 2 has a stored snapshot");
-            let body: serde_json::Value = serde_json::from_slice(&snap.snapshot.into_inner()).unwrap();
+            // Precondition: member 2's stored snapshot predates the cut (not format 3).
             assert_ne!(
-                body.get("format").and_then(|f| f.as_u64()),
-                Some(3),
+                stored_format(&b, "2").await,
+                3,
                 "member 2's stored snapshot must predate the cut for this test to mean anything"
             );
 
@@ -654,6 +665,12 @@ async fn a_new_leader_with_a_pre_cut_snapshot_does_not_stall_the_cut_members() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
 
+            // Still pre-cut at the write: a policy build between the two points would change the case.
+            assert_ne!(
+                stored_format(&b, "2").await,
+                3,
+                "member 2's stored snapshot was rebuilt after the cut before the write; the case changed"
+            );
             // A new write on the new leader must reach every member within 20 s. The leader refuses
             // writes ("new leader is catching up") until its own term's entry commits, which needs
             // the other members to answer: retry the write for the whole bound.

@@ -2014,11 +2014,10 @@ mod cut_tests {
     }
 
     #[test]
-    fn a_pre_cut_snapshot_sits_below_the_cut_so_a_member_past_the_cut_never_needs_it() {
-        // Liveness: a leader keeps serving a stored pre-cut (format 1) snapshot until a policy build
-        // replaces it. That snapshot can only be sent to a member below its index. A member that is
-        // cut has applied the Compact at index C or installed a snapshot taken after it, so its
-        // applied index is at least C, above the stored index X < C.
+    fn a_pre_cut_snapshot_sits_below_the_cut() {
+        // Documents the ordering the liveness argument relies on; it does not prove liveness. A
+        // stored pre-cut snapshot (index X) is served until a build replaces it. Its index is below
+        // the cut's Compact index C, and a member that has applied the cut is at C or later.
         let t = tempfile::tempdir().unwrap();
         let (store, sm) = fresh(t.path());
         store.commit_batch(history(30)).unwrap();
