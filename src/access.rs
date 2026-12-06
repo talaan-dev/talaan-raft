@@ -21,6 +21,7 @@ use openraft::raft::{
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io::Cursor;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::Instant;
@@ -37,6 +38,8 @@ pub struct Access {
     revoked: RwLock<BTreeSet<u64>>,
     /// Polled `release` of each other member, with when it was read.
     seen: Mutex<BTreeMap<u64, (Instant, Option<String>)>>,
+    /// Set in certificate mode: member raft URLs must be https.
+    https_only: AtomicBool,
 }
 
 struct Release {
@@ -51,7 +54,18 @@ impl Access {
             release: OnceLock::new(),
             revoked: RwLock::new(BTreeSet::new()),
             seen: Mutex::new(BTreeMap::new()),
+            https_only: AtomicBool::new(false),
         }
+    }
+
+    /// Whether member raft URLs must be `https://` (certificate mode). Membership changes refuse others.
+    pub fn https_only(&self) -> bool {
+        self.https_only.load(Ordering::SeqCst)
+    }
+
+    /// Require `https://` raft URLs from now on. Set by `http::router_with_auth` in any mode but secret.
+    pub(crate) fn require_https(&self) {
+        self.https_only.store(true, Ordering::SeqCst);
     }
 
     /// Set this member's release and the minimum release for the gate. Only the first call counts.
