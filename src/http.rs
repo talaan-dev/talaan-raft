@@ -374,6 +374,10 @@ fn inconsistent_snapshot(
 
 /// Test-only pause point in `snapshot`: after its check and before the install, it signals
 /// `reached` and waits for `release`. Set by a unit test, and only ever set by that test.
+/// Test hook: holds each snapshot install this long, inside the append gate. Zero in production.
+#[doc(hidden)]
+pub static INSTALL_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Microseconds the last snapshot install held the append gate (appends wait for it). Read by tests and
 /// for observability.
 #[doc(hidden)]
@@ -418,6 +422,22 @@ async fn snapshot(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
             tracing::warn!("refusing snapshot: {why}");
             return (StatusCode::UNPROCESSABLE_ENTITY, why).into_response();
         }
+        // A compacted member cannot take a format 1 or 2 snapshot: install would refuse it as a fatal
+        // error. Refuse here (422) and keep the member running. Install keeps the same check, since
+        // the cut can land after this read.
+        if s.access.scanned() > 0 {
+            let refused = match crate::store::body_format(b.data.as_bytes()) {
+                Ok(f) if f >= 3 => None,
+                Ok(f) => Some(format!(
+                    "format {f} snapshot refused: this member's history is cut, so it needs format 3"
+                )),
+                Err(e) => Some(format!("snapshot body does not decode: {e}")),
+            };
+            if let Some(why) = refused {
+                tracing::warn!("refusing snapshot: {why}");
+                return (StatusCode::UNPROCESSABLE_ENTITY, why).into_response();
+            }
+        }
     }
     let snap = SnapshotOf::<TypeConfig, Cursor<Vec<u8>>> {
         meta: b.meta,
@@ -430,6 +450,10 @@ async fn snapshot(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
             reached.notify_one();
             release.notified().await;
         }
+    }
+    let delay = INSTALL_DELAY_MS.load(std::sync::atomic::Ordering::SeqCst);
+    if delay > 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
     }
     let r = s.raft.install_full_snapshot(b.vote, snap).await;
     LAST_SNAPSHOT_HOLD_MICROS.store(

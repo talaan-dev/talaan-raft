@@ -46,6 +46,8 @@ pub struct Access {
     cut: AtomicBool,
     /// Polled compaction capability of each other member, with when it was read.
     seen_compacts: Mutex<BTreeMap<u64, (Instant, bool)>>,
+    /// The member's compactor, when it has one: `scanned` reads the store's scan point through it.
+    scan: OnceLock<Arc<dyn crate::Compactor>>,
     /// Set in certificate mode: member raft URLs must be https.
     https_only: AtomicBool,
 }
@@ -66,7 +68,21 @@ impl Access {
             cut: AtomicBool::new(false),
             seen_compacts: Mutex::new(BTreeMap::new()),
             https_only: AtomicBool::new(false),
+            scan: OnceLock::new(),
         }
+    }
+
+    /// Give this access the store's scan point (set once, when the member opens its store).
+    pub(crate) fn set_scan(&self, k: Arc<dyn crate::Compactor>) {
+        let _ = self.scan.set(k);
+    }
+
+    /// The store's scan point: 0 when the member has never cut its history.
+    pub(crate) fn scanned(&self) -> u64 {
+        self.scan
+            .get()
+            .and_then(|k| k.compacted_scanned().ok())
+            .unwrap_or(0)
     }
 
     /// Record that this member runs a compactor.

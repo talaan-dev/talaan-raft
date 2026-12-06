@@ -297,6 +297,11 @@ struct Decoded {
     events: Vec<DirectoryEvent>,
 }
 
+/// The format of a snapshot body, read for the snapshot precheck.
+pub(crate) fn body_format(bytes: &[u8]) -> io::Result<u32> {
+    Ok(decode(bytes)?.format)
+}
+
 fn decode(bytes: &[u8]) -> io::Result<Decoded> {
     let v: serde_json::Value = serde_json::from_slice(bytes).map_err(ioe)?;
     if v.get("format").and_then(|f| f.as_u64()) == Some(3) {
@@ -473,6 +478,9 @@ pub(crate) fn open(
         }
         Some(_) => {}
         None => put_meta(&db, "member_id", &id).map_err(|e| e.to_string())?,
+    }
+    if let Some(k) = &compactor {
+        access.set_scan(k.clone());
     }
     let sm = StateMachine {
         db: db.clone(),

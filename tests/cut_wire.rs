@@ -389,10 +389,20 @@ async fn a_far_behind_member_installs_over_the_gated_route_and_appends_wait_brie
             fill(&a, 0, 300).await;
             cut_all(&a).await;
             let b = node(2, &t2.path().join("b"), true).await;
+            talaan_raft::http::LAST_SNAPSHOT_HOLD_MICROS.store(0, std::sync::atomic::Ordering::SeqCst);
             a.raft.add_learner(2, member(&b, 2), false).await.unwrap();
             poll(&a).await;
             a.raft.trigger().snapshot().await.expect("trigger snapshot");
             wait_count(&b, 300).await;
+            // The handler records its hold after the install returns, which can be after the data is
+            // visible: wait for the record.
+            let start = Instant::now();
+            while talaan_raft::http::LAST_SNAPSHOT_HOLD_MICROS.load(std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                assert!(start.elapsed() < Duration::from_secs(10), "no snapshot hold was recorded");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
             // The install came in over HTTP through the gated /raft/snapshot route: the handler
             // recorded how long it held the gate, which is how long appends waited.
             let held = std::time::Duration::from_micros(
@@ -409,6 +419,107 @@ async fn a_far_behind_member_installs_over_the_gated_route_and_appends_wait_brie
                 b.store.compacted_scanned().unwrap(),
                 a.store.compacted_scanned().unwrap(),
                 "the joiner holds the cut"
+            );
+        },
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_compacted_member_refuses_a_format_one_snapshot_with_422_and_keeps_running() {
+    within(
+        "a_compacted_member_refuses_a_format_one_snapshot_with_422_and_keeps_running",
+        async {
+            let t = tempfile::tempdir().unwrap();
+            let a = node(1, &t.path().join("a"), true).await;
+            a.raft
+                .initialize(BTreeMap::from([(1, member(&a, 1))]))
+                .await
+                .unwrap();
+            lead(&a).await;
+            fill(&a, 0, 20).await;
+            cut_all(&a).await;
+            assert!(
+                a.store.compacted_scanned().unwrap() > 0,
+                "the member is cut"
+            );
+            // Same vote, so the precheck's vote check passes and the body's format decides.
+            let vote = a.raft.metrics().borrow_watched().vote;
+            let body = serde_json::json!({
+                "vote": serde_json::to_value(vote).unwrap(),
+                "meta": serde_json::to_value(
+                    openraft::alias::SnapshotMetaOf::<talaan_raft::TypeConfig>::default()
+                ).unwrap(),
+                "data": r#"{"head":0,"events":[]}"#,
+            });
+            let r = reqwest::Client::new()
+                .post(format!("{}/raft/snapshot", a.url))
+                .bearer_auth(SECRET)
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(
+                a.raft.metrics().borrow_watched().running_state.is_ok(),
+                "the member is still running"
+            );
+        },
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_three_member_leader_keeps_its_term_while_a_member_installs() {
+    within(
+        "a_three_member_leader_keeps_its_term_while_a_member_installs",
+        async {
+            let (t1, t2, t3) = (
+                tempfile::tempdir().unwrap(),
+                tempfile::tempdir().unwrap(),
+                tempfile::tempdir().unwrap(),
+            );
+            let a = node(1, &t1.path().join("a"), true).await;
+            a.raft
+                .initialize(BTreeMap::from([(1, member(&a, 1))]))
+                .await
+                .unwrap();
+            lead(&a).await;
+            fill(&a, 0, 300).await;
+            cut_all(&a).await;
+            let b = node(2, &t2.path().join("b"), true).await;
+            let c = node(3, &t3.path().join("c"), true).await;
+            let access = a.cl.access();
+            for id in [2, 3] {
+                access.observe_release(id, Some("0.8.0".into()));
+                access.observe_compacts(id, true);
+            }
+            talaan_raft::add_member(&a.raft, &access, 2, member(&b, 2), true)
+                .await
+                .expect("member 2 joins");
+            let before = a.raft.metrics().borrow_watched().clone();
+            // Member 3 installs the cut snapshot with a 1 s hold inside the append gate.
+            talaan_raft::http::INSTALL_DELAY_MS.store(1000, std::sync::atomic::Ordering::SeqCst);
+            let t0 = Instant::now();
+            talaan_raft::add_member(&a.raft, &access, 3, member(&c, 3), true)
+                .await
+                .expect("member 3 joins through a delayed install");
+            let took = t0.elapsed();
+            talaan_raft::http::INSTALL_DELAY_MS.store(0, std::sync::atomic::Ordering::SeqCst);
+            wait_count(&c, 300).await;
+            let after = a.raft.metrics().borrow_watched().clone();
+            eprintln!(
+                "INSTALL with a 1 s hold: join took {took:?}; leader {:?} term {}",
+                after.current_leader, after.current_term
+            );
+            assert!(
+                took >= Duration::from_secs(1),
+                "the install was held: {took:?}"
+            );
+            assert_eq!(
+                (after.current_leader, after.current_term),
+                (before.current_leader, before.current_term),
+                "the leader and term held through the install"
             );
         },
     )

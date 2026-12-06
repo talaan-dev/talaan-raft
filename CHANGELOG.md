@@ -85,6 +85,9 @@ All notable changes to this project are documented here. The format follows
  - 2026-12-05
 
 ### Changed
+- Appends to a follower wait while it installs a snapshot. A large install can make the leader's appends to that
+  one follower time out, and the leader retries them. A 2-member cluster cannot commit during a snapshot install,
+  so run 3 or more members. Snapshot installs also hold the gate for their full duration, which is the cause.
 - **An append that carries entries may wait up to 400 ms for a follower's answer** (it waited 100 ms, openraft's
   heartbeat-derived timeout). Heartbeats keep 100 ms, so a dead member is noticed as fast as before, and 400 ms stays
   below the 500 ms election minimum (checked at compile time). A follower that's briefly busy, e.g. writing to disk
