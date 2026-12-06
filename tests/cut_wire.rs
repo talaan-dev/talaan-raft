@@ -228,7 +228,7 @@ async fn a_far_behind_member_takes_the_cut_and_follows_later_cuts() {
             a.raft.add_learner(2, member(&b, 2), false).await.unwrap();
             // The cut snapshot needs member 2's release and compactor, so poll before the next build.
             poll(&a).await;
-            let _ = a.raft.trigger().snapshot().await;
+            a.raft.trigger().snapshot().await.expect("trigger snapshot");
             wait_count(&b, 300).await;
             assert_eq!(
                 b.store.compacted_scanned().unwrap(),
@@ -326,6 +326,49 @@ async fn add_member_refuses_a_joiner_without_a_compactor_once_history_is_cut() {
             talaan_raft::add_member(&a.raft, &access, 3, member(&c, 3), false)
                 .await
                 .expect("a joiner with a compactor is added");
+            // The joiner has the cut history, not just its log.
+            wait_count(&c, 20).await;
+            assert_eq!(
+                c.store.compacted_scanned().unwrap(),
+                a.store.compacted_scanned().unwrap(),
+                "the joiner holds the cut"
+            );
+            assert_eq!(
+                kept(&c.store),
+                kept(&a.store),
+                "the joiner holds the same kept history"
+            );
+        },
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn add_member_admits_a_joiner_without_a_compactor_when_nothing_is_cut() {
+    within(
+        "add_member_admits_a_joiner_without_a_compactor_when_nothing_is_cut",
+        async {
+            let (t1, t2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let a = node(1, &t1.path().join("a"), true).await;
+            a.raft
+                .initialize(BTreeMap::from([(1, member(&a, 1))]))
+                .await
+                .unwrap();
+            lead(&a).await;
+            fill(&a, 0, 20).await;
+            let b = node(2, &t2.path().join("b"), false).await;
+            let access = a.cl.access();
+            access.observe_release(2, Some("0.8.0".into()));
+            access.observe_compacts(2, false);
+            talaan_raft::add_member(&a.raft, &access, 2, member(&b, 2), false)
+                .await
+                .expect("nothing is cut, so a joiner without a compactor is admitted");
+            wait_count(&b, 20).await;
+            assert_eq!(
+                b.store.compacted_scanned().unwrap(),
+                0,
+                "no cut, no cut history"
+            );
         },
     )
     .await;

@@ -21,7 +21,8 @@ All notable changes to this project are documented here. The format follows
 - A compaction entry and its `Applied` record are written as one step under a lock, and a snapshot build reads
   them under the same lock (after a few unlocked tries), so a snapshot never pairs a cut past its head. If the
   scan point keeps moving, the build pins it instead of holding the lock for its pages: a Compact apply waits
-  for that build, Events applies and reads go on, and an install waits too.
+  for that build, and an install waits too. Apply is serial, so Events entries queued behind that Compact wait
+  as well; the stall is bounded by one build's pages.
 - **Snapshot format 3** carries the cut (`compacted_before`), the revoked set and the kept events under
   `kept`. It has no `events` key, so a 0.7.1 member refuses it instead of installing it without its cut. A
   writer uses the lowest format the state needs: format 3 once history was compacted, else 2, else 1.

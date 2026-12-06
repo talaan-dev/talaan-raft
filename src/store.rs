@@ -382,6 +382,15 @@ pub struct StateMachine {
     /// Compact apply or an install waits on `unpinned`. Events applies never wait.
     lock: Arc<std::sync::Mutex<bool>>,
     unpinned: Arc<std::sync::Condvar>,
+    /// True while an install runs in this process. Builds defer on it. A failed install clears it
+    /// on every exit; the `installing` marker stays for restart recovery.
+    busy: Arc<std::sync::atomic::AtomicBool>,
+    /// Test only: each count makes one unpinned try return as if the scan point moved.
+    #[cfg(test)]
+    moves: Arc<std::sync::atomic::AtomicUsize>,
+    /// Test only: how many builds took the pin.
+    #[cfg(test)]
+    pinned_builds: Arc<std::sync::atomic::AtomicUsize>,
     /// Test only: runs once between a build's first read and its pages (see `build_once` and
     /// `build_pinned`).
     #[cfg(test)]
@@ -390,6 +399,22 @@ pub struct StateMachine {
 
 #[cfg(test)]
 type TestHook = Option<Box<dyn FnOnce() + Send>>;
+
+/// Sets an in-process flag for its scope. It clears on every exit, errors included.
+struct Busy<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl<'a> Busy<'a> {
+    fn set(f: &'a std::sync::atomic::AtomicBool) -> Self {
+        f.store(true, std::sync::atomic::Ordering::SeqCst);
+        Busy(f)
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 /// Unpinned builds that restart on a moving scan point before the fallback pins it.
 const BUILD_TRIES: usize = 3;
@@ -456,6 +481,11 @@ pub(crate) fn open(
         compactor,
         lock: Arc::new(std::sync::Mutex::new(false)),
         unpinned: Arc::new(std::sync::Condvar::new()),
+        busy: Default::default(),
+        #[cfg(test)]
+        moves: Default::default(),
+        #[cfg(test)]
+        pinned_builds: Default::default(),
         #[cfg(test)]
         hook: Default::default(),
     };
@@ -653,6 +683,7 @@ impl StateMachine {
         meta: SnapshotMetaOf<TypeConfig>,
         snapshot: Cursor<Vec<u8>>,
     ) -> io::Result<()> {
+        let _busy = Busy::set(&self.busy);
         let data = decode(snapshot.get_ref())?;
         // Held to the end: a build that runs beside the install waits for it (and never reads the
         // half-compacted directory), and the install is one step to every other reader.
@@ -901,6 +932,11 @@ impl StateMachine {
     /// One unpinned build. The lock is held only for the read and the final check; pages and
     /// encoding run beside applies. `Ok(None)`: the scan point moved; the caller tries again.
     fn build_once(&self) -> io::Result<Option<SnapshotOf<TypeConfig, Cursor<Vec<u8>>>>> {
+        #[cfg(test)]
+        if self.moves.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            self.moves.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            return Ok(None);
+        }
         let (a, scanned) = {
             let _read = self.lock_unpinned();
             self.applied_and_scanned()?
@@ -947,6 +983,9 @@ impl StateMachine {
             read
         };
         let _unpin = Unpin(self);
+        #[cfg(test)]
+        self.pinned_builds
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         #[cfg(test)]
         {
             let hook = self.hook.lock().unwrap().take();
@@ -1043,7 +1082,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             let me = self.clone();
             let read = off(move || {
                 // An install in progress holds the lock: defer rather than wait for it here.
-                if meta_bytes(&me.db, "installing")?.is_some() {
+                if me.busy.load(std::sync::atomic::Ordering::SeqCst) {
                     return Ok(None);
                 }
                 let a: Applied = get_meta(&me.db, "applied")?.unwrap_or_default();
@@ -1169,6 +1208,40 @@ mod install_tests {
 
     fn marker(sm: &StateMachine) -> Option<Installing> {
         get_meta(&sm.db, "installing").unwrap()
+    }
+
+    #[test]
+    fn a_failed_install_after_import_does_not_block_later_builds() {
+        // The injected stop leaves the marker for restart recovery. The process goes on, so a build
+        // must not defer on that marker until the next restart.
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let d = dir(t.path());
+        let (_, sm) = open(
+            &t.path().join("raft.redb"),
+            d.clone(),
+            1,
+            Arc::new(Access::new(1)),
+            None,
+        )
+        .unwrap();
+        let (head, evs) = snapshot();
+        FAIL_AFTER_IMPORT.store(true, Ordering::SeqCst);
+        let r = sm.install(SnapshotMetaOf::<TypeConfig>::default(), bytes(head, evs));
+        FAIL_AFTER_IMPORT.store(false, Ordering::SeqCst);
+        assert!(r.is_err(), "the injected stop");
+        assert!(
+            marker(&sm).is_some(),
+            "the marker stays for restart recovery"
+        );
+        assert!(!sm.busy.load(Ordering::SeqCst), "no install is in flight");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut sm = sm;
+        assert!(
+            rt.block_on(sm.try_create_snapshot_builder(false)).is_some(),
+            "a later policy build is not deferred"
+        );
+        sm.build().unwrap();
     }
 
     #[test]
@@ -2111,6 +2184,76 @@ mod cut_tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("no compactor"), "{err}");
+    }
+
+    #[test]
+    fn build_falls_back_to_the_pin_after_three_tries() {
+        // Three moving tries make build() take the fallback: the counter says it did, and the
+        // snapshot is still the one at the applied head.
+        let t = tempfile::tempdir().unwrap();
+        let (store, sm) = fresh(t.path());
+        store.commit_batch(history(10)).unwrap();
+        set_applied(&sm, 10);
+        sm.moves.store(3, std::sync::atomic::Ordering::SeqCst);
+        let snap = sm.build().unwrap();
+        assert_eq!(
+            sm.moves.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "three tries ran"
+        );
+        assert_eq!(
+            sm.pinned_builds.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "then the pin"
+        );
+        assert_eq!(decode(&snap.snapshot.get_ref().clone()).unwrap().head, 10);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_compact_then_events_apply_waits_behind_a_pinned_build_for_a_bounded_time() {
+        // apply is serial: an Events entry after a Compact waits until the pin clears. The hook holds
+        // the pin for a known time, and the stall is measured.
+        let t = tempfile::tempdir().unwrap();
+        let (store, sm) = fresh(t.path());
+        store.commit_batch(history(30)).unwrap();
+        set_applied(&sm, 20);
+        let pause = std::time::Duration::from_millis(400);
+        let (pinned_tx, pinned_rx) = std::sync::mpsc::channel::<()>();
+        *sm.hook.lock().unwrap() = Some(Box::new(move || {
+            pinned_tx.send(()).unwrap();
+            std::thread::sleep(pause);
+        }));
+        sm.moves.store(3, std::sync::atomic::Ordering::SeqCst);
+        let build_sm = sm.clone();
+        let build = tokio::task::spawn_blocking(move || build_sm.build().unwrap());
+        tokio::task::spawn_blocking(move || pinned_rx.recv().unwrap())
+            .await
+            .unwrap();
+        let mut apply_sm = sm.clone();
+        let stream = futures_util::stream::iter(vec![
+            Ok::<_, io::Error>((
+                entry(21, serde_json::json!({"compact": {"before": 25}})),
+                None,
+            )),
+            Ok((entry(22, serde_json::json!([])), None)),
+        ]);
+        let t0 = std::time::Instant::now();
+        openraft::storage::RaftStateMachine::apply(&mut apply_sm, stream)
+            .await
+            .unwrap();
+        let stall = t0.elapsed();
+        build.await.unwrap();
+        eprintln!(
+            "STALL Compact then Events behind a pinned build: {stall:?} (pin held {pause:?})"
+        );
+        assert!(
+            stall >= std::time::Duration::from_millis(100),
+            "the Compact waited: {stall:?}"
+        );
+        assert!(
+            stall < std::time::Duration::from_secs(5),
+            "bounded by one build's pages: {stall:?}"
+        );
     }
 
     #[test]
