@@ -41,6 +41,9 @@ pub struct Access {
     /// Whether this member runs a compactor (`Cluster::with_compactor`). A member without one must
     /// never take a Compact entry, so a compaction waits until every member reports one.
     compacts: AtomicBool,
+    /// Whether this member's history was ever cut (a Compact applied, or a snapshot with a cut
+    /// installed). Once it was, a joiner without a compactor would keep history the cluster removed.
+    cut: AtomicBool,
     /// Polled compaction capability of each other member, with when it was read.
     seen_compacts: Mutex<BTreeMap<u64, (Instant, bool)>>,
 }
@@ -58,6 +61,7 @@ impl Access {
             revoked: RwLock::new(BTreeSet::new()),
             seen: Mutex::new(BTreeMap::new()),
             compacts: AtomicBool::new(false),
+            cut: AtomicBool::new(false),
             seen_compacts: Mutex::new(BTreeMap::new()),
         }
     }
@@ -65,6 +69,16 @@ impl Access {
     /// Record that this member runs a compactor.
     pub(crate) fn set_compacts(&self) {
         self.compacts.store(true, Ordering::SeqCst);
+    }
+
+    /// Record that this member's history was cut.
+    pub(crate) fn set_cut(&self) {
+        self.cut.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether this member's history was ever cut (see the field).
+    pub fn has_cut(&self) -> bool {
+        self.cut.load(Ordering::SeqCst)
     }
 
     /// Whether this member runs a compactor.

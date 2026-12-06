@@ -596,6 +596,13 @@ pub async fn add_member(
             "member {id} reports no release, or one older than certificates allow; upgrade it first"
         )));
     }
+    // A joiner that cannot keep the cut history (no compactor) would diverge from the cluster.
+    if access.has_cut() && !access.compaction_ok([id]) {
+        return Err(MemberError::Refused(format!(
+            "member {id} has no compactor (or reports none), and this cluster's history is cut; \
+             start it with Cluster::with_compactor first"
+        )));
+    }
     if now.members.get(&id).is_some_and(|m| *m != member) {
         return Err(MemberError::Refused(format!(
             "member {id} already exists with other addresses; remove it first"

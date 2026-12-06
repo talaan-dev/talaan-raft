@@ -1,0 +1,332 @@
+//! Cut history over the wire: a far-behind member takes the cut snapshot while its own builder may
+//! run, and later cuts reach it through its log; a member without a compactor halts on a Compact
+//! instead of keeping history, and `add_member` refuses it once the history is cut.
+
+use openraft::rt::WatchReceiver;
+use std::collections::BTreeMap;
+use std::io;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use talaan_core::{Directory, Entry, EntryStore, Principal};
+use talaan_raft::{Cluster, Compact, Compactor, Member, TalaanRaft, http::HttpNetwork};
+use talaan_store_redb::RedbStore;
+
+/// Every node started by the running test, for the watchdog's dump (run with --test-threads=1).
+static REGISTRY: std::sync::Mutex<Vec<(u64, TalaanRaft)>> = std::sync::Mutex::new(Vec::new());
+
+/// Runs one test body under a deadline. On timeout it prints each node's state, then panics.
+async fn within<F: std::future::Future<Output = ()>>(name: &str, body: F) {
+    REGISTRY.lock().unwrap().clear();
+    if tokio::time::timeout(Duration::from_secs(60), body)
+        .await
+        .is_err()
+    {
+        eprintln!("WATCHDOG {name}: timed out after 60s");
+        for (id, raft) in REGISTRY.lock().unwrap().iter() {
+            let m = raft.metrics().borrow_watched().clone();
+            eprintln!(
+                "WATCHDOG node {id}: running_state={:?} state={:?} leader={:?} last_applied={:?} snapshot={:?} purged={:?} membership={:?}",
+                m.running_state,
+                m.state,
+                m.current_leader,
+                m.last_applied,
+                m.snapshot,
+                m.purged,
+                m.membership_config
+            );
+        }
+        panic!("{name} timed out");
+    }
+}
+
+const SUFFIX: &str = "dc=example,dc=org";
+const SECRET: &str = "s3cret-cut-wire-test";
+
+/// The store as the compactor a caller wires in.
+struct Cut(Arc<RedbStore>);
+
+impl Compactor for Cut {
+    fn compact(&self, before: u64) -> io::Result<u64> {
+        self.0
+            .compact(before)
+            .map_err(|e| io::Error::other(e.to_string()))
+    }
+    fn compacted_scanned(&self) -> io::Result<u64> {
+        self.0
+            .compacted_scanned()
+            .map_err(|e| io::Error::other(e.to_string()))
+    }
+}
+
+struct Node {
+    id: u64,
+    dir: Arc<Directory>,
+    raft: TalaanRaft,
+    cl: Cluster,
+    store: Arc<RedbStore>,
+    url: String,
+    _server: tokio::task::JoinHandle<()>,
+}
+
+async fn node(id: u64, data: &Path, with_cut: bool) -> Node {
+    std::fs::create_dir_all(data).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let store = Arc::new(RedbStore::open(&data.join("talaan.redb")).unwrap());
+    // Snapshots every 50 entries, and the log keeps only 5 of them: a late member needs a snapshot.
+    let mut cl = Cluster::new(id)
+        .with_snapshot_every(50)
+        .with_release("0.8.0", "0.8.0");
+    if with_cut {
+        cl = cl.with_compactor(Arc::new(Cut(store.clone())));
+    }
+    let dir = Arc::new(
+        Directory::new(
+            store.clone(),
+            vec![],
+            SUFFIX,
+            "cn=admin,dc=example,dc=org",
+            "pw",
+        )
+        .unwrap()
+        .with_consensus(cl.consensus()),
+    );
+    let raft = cl
+        .start(dir.clone(), data, HttpNetwork::new(SECRET.into()))
+        .await
+        .unwrap();
+    let app = talaan_raft::http::router(raft.clone(), SECRET.into(), cl.access());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    REGISTRY.lock().unwrap().push((id, raft.clone()));
+    Node {
+        id,
+        dir,
+        raft,
+        cl,
+        store,
+        url,
+        _server: server,
+    }
+}
+
+fn member(n: &Node, id: u64) -> Member {
+    Member {
+        raft_url: n.url.clone(),
+        ldap_url: format!("ldap://n{id}:389"),
+        api_url: String::new(),
+    }
+}
+
+fn admin() -> Principal {
+    Principal::Admin("cn=test".into())
+}
+
+/// Wait until `n` is the leader and a write lands.
+async fn lead(n: &Node) {
+    let start = Instant::now();
+    while talaan_raft::status(&n.raft).leader != Some(n.id) {
+        assert!(start.elapsed() < Duration::from_secs(10), "no leader");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let d = n.dir.clone();
+    let t = Instant::now();
+    loop {
+        let d2 = d.clone();
+        let ok = tokio::task::spawn_blocking(move || d2.bootstrap(&[SUFFIX.to_string()]).is_ok())
+            .await
+            .unwrap();
+        if ok {
+            return;
+        }
+        assert!(t.elapsed() < Duration::from_secs(10), "bootstrap");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Add users `from..from+n`, each with a 2 KB attribute, on a blocking thread.
+async fn fill(n: &Node, from: usize, count: usize) {
+    let d = n.dir.clone();
+    let filler = "x".repeat(2_000);
+    tokio::task::spawn_blocking(move || {
+        for i in from..from + count {
+            let uid = format!("u{i}");
+            d.add(
+                &admin(),
+                Entry::new(format!("uid={uid},ou=people,{SUFFIX}"))
+                    .with("objectClass", &["top", "inetOrgPerson"])
+                    .with("uid", &[uid.as_str()])
+                    .with("cn", &[uid.as_str()])
+                    .with("sn", &[uid.as_str()])
+                    .with("description", &[filler.as_str()]),
+            )
+            .unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// Cut everything the leader has, a window at a time.
+async fn cut_all(n: &Node) {
+    for _ in 0..200 {
+        if n.cl.compact(u64::MAX).await.unwrap().done {
+            return;
+        }
+    }
+    panic!("the cut did not finish");
+}
+
+/// Poll every member's release and compactor, so the gate reads fresh values.
+async fn poll(n: &Node) {
+    let client = talaan_raft::release_client(None).unwrap();
+    talaan_raft::poll_releases(&n.raft, &n.cl.access(), &client).await;
+}
+
+fn count(dir: &Directory) -> usize {
+    let f = talaan_core::domain::filter::parse("(objectClass=inetOrgPerson)").unwrap();
+    dir.search(&admin(), SUFFIX, talaan_core::Scope::Sub, &f, &[], None)
+        .map(|v| v.len())
+        .unwrap_or(0)
+}
+
+async fn wait_count(n: &Node, want: usize) {
+    let t = Instant::now();
+    while count(&n.dir) < want {
+        assert!(
+            t.elapsed() < Duration::from_secs(60),
+            "a member has {} of {want} users: it never caught up",
+            count(&n.dir)
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// The member's kept events, as a comparable value.
+fn kept(s: &RedbStore) -> String {
+    format!("{:?}", s.events_after(0, usize::MAX).unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_far_behind_member_takes_the_cut_and_follows_later_cuts() {
+    within(
+        "a_far_behind_member_takes_the_cut_and_follows_later_cuts",
+        async {
+            let (t1, t2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let a = node(1, &t1.path().join("a"), true).await;
+            a.raft
+                .initialize(BTreeMap::from([(1, member(&a, 1))]))
+                .await
+                .unwrap();
+            lead(&a).await;
+            fill(&a, 0, 300).await;
+            cut_all(&a).await;
+            assert!(a.store.compacted_scanned().unwrap() > 0, "the leader cut");
+
+            // Member 2 joins far behind: it has nothing, and the leader's log is long purged.
+            let b = node(2, &t2.path().join("b"), true).await;
+            a.raft.add_learner(2, member(&b, 2), false).await.unwrap();
+            // The cut snapshot needs member 2's release and compactor, so poll before the next build.
+            poll(&a).await;
+            let _ = a.raft.trigger().snapshot().await;
+            wait_count(&b, 300).await;
+            assert_eq!(
+                b.store.compacted_scanned().unwrap(),
+                a.store.compacted_scanned().unwrap(),
+                "the joiner holds the same cut"
+            );
+
+            // Later cuts reach the joiner through its own log (Compact entries it applies).
+            fill(&a, 300, 50).await;
+            poll(&a).await;
+            cut_all(&a).await;
+            wait_count(&b, 350).await;
+            assert_eq!(kept(&b.store), kept(&a.store), "the same kept history");
+            assert_eq!(
+                b.store.compacted_scanned().unwrap(),
+                a.store.compacted_scanned().unwrap()
+            );
+        },
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_without_a_compactor_halts_on_a_cut_and_keeps_its_applied() {
+    within("a_member_without_a_compactor_halts_on_a_cut_and_keeps_its_applied", async {
+    let (t1, t2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let a = node(1, &t1.path().join("a"), true).await;
+    a.raft
+        .initialize(BTreeMap::from([(1, member(&a, 1))]))
+        .await
+        .unwrap();
+    lead(&a).await;
+    fill(&a, 0, 20).await;
+
+    let b = node(2, &t2.path().join("b"), false).await;
+    a.raft.add_learner(2, member(&b, 2), false).await.unwrap();
+    wait_count(&b, 20).await;
+    // The gate is bypassed on purpose: a raw Compact reaches member 2, which has no compactor.
+    let resp = a
+        .raft
+        .client_write(talaan_raft::Entry::Compact(Compact::before(10)))
+        .await
+        .unwrap();
+    let cut_index = resp.log_id.index();
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let applied = b
+        .raft
+        .metrics()
+        .borrow_watched()
+        .last_applied
+        .map(|l| l.index())
+        .unwrap_or(0);
+    assert!(
+        applied < cut_index,
+        "member 2 applied the cut at {cut_index} (applied {applied}): it must halt, not skip it"
+    );
+    assert_eq!(
+        b.store.compacted_scanned().unwrap(),
+        0,
+        "member 2 kept its history"
+    );
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn add_member_refuses_a_joiner_without_a_compactor_once_history_is_cut() {
+    within(
+        "add_member_refuses_a_joiner_without_a_compactor_once_history_is_cut",
+        async {
+            let (t1, t2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let a = node(1, &t1.path().join("a"), true).await;
+            a.raft
+                .initialize(BTreeMap::from([(1, member(&a, 1))]))
+                .await
+                .unwrap();
+            lead(&a).await;
+            fill(&a, 0, 20).await;
+            cut_all(&a).await;
+            let b = node(2, &t2.path().join("b"), false).await;
+            let access = a.cl.access();
+            access.observe_release(2, Some("0.8.0".into()));
+            access.observe_compacts(2, false);
+            let err = talaan_raft::add_member(&a.raft, &access, 2, member(&b, 2), false)
+                .await
+                .expect_err("a cut history needs a compactor on every joiner")
+                .to_string();
+            assert!(err.contains("no compactor"), "{err}");
+
+            // A joiner that really has a compactor is added and catches up. (Node 2 has none, so
+            // it must not be added by spoofing its flag: its install would go Fatal.)
+            let c = node(3, &t2.path().join("c"), true).await;
+            access.observe_release(3, Some("0.8.0".into()));
+            access.observe_compacts(3, true);
+            talaan_raft::add_member(&a.raft, &access, 3, member(&c, 3), false)
+                .await
+                .expect("a joiner with a compactor is added");
+        },
+    )
+    .await;
+}

@@ -15,9 +15,13 @@ All notable changes to this project are documented here. The format follows
   committed, and while the version gate does not pass. Every member that takes part needs a compactor:
   `Cluster::with_compactor(Arc<dyn Compactor>)`, backed by the store the `Directory` uses. A cut also waits
   until every member reports a compactor (`GET /raft/compaction`). A member without one halts when it applies
-  a Compact entry rather than keeping history the cluster cut.
+  a Compact entry rather than keeping history the cluster cut. The capability and release are polled, so a
+  reading can be up to 30 s old (`RELEASE_MAX_AGE`); a member that loses its compactor in that window halts
+  loudly at its next Compact. Once a cut exists, `add_member` refuses a joiner without a compactor.
 - A compaction entry and its `Applied` record are written as one step under a lock, and a snapshot build reads
-  them under the same lock (after a few unlocked tries), so a snapshot never pairs a cut past its head.
+  them under the same lock (after a few unlocked tries), so a snapshot never pairs a cut past its head. If the
+  scan point keeps moving, the build pins it instead of holding the lock for its pages: a Compact apply waits
+  for that build, Events applies and reads go on, and an install waits too.
 - **Snapshot format 3** carries the cut (`compacted_before`), the revoked set and the kept events under
   `kept`. It has no `events` key, so a 0.7.1 member refuses it instead of installing it without its cut. A
   writer uses the lowest format the state needs: format 3 once history was compacted, else 2, else 1.

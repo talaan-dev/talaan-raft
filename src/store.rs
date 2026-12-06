@@ -376,16 +376,25 @@ pub struct StateMachine {
     dir: Arc<Directory>,
     access: Arc<Access>,
     compactor: Option<Arc<dyn Compactor>>,
-    /// Held while a Compact is applied together with its `Applied` write, and while a build reads
-    /// `Applied` with the scan point (design 6). Without it a build can read an old `Applied` and a
-    /// newer scan point, and pair a cut past its head.
-    lock: Arc<std::sync::Mutex<()>>,
+    /// Held while a Compact is applied with its `Applied` write, while a build reads `Applied` with
+    /// the scan point (design 6), and while an install runs. The bool is true while a build is
+    /// pinned: it has read `Applied` and the scan point and pages with the lock released, so a
+    /// Compact apply or an install waits on `unpinned`. Events applies never wait.
+    lock: Arc<std::sync::Mutex<bool>>,
+    unpinned: Arc<std::sync::Condvar>,
+    /// Test only: runs once between a build's first read and its pages (see `build_once` and
+    /// `build_pinned`).
+    #[cfg(test)]
+    hook: Arc<std::sync::Mutex<TestHook>>,
 }
 
-/// Builds that restart on a moving scan point before the last one holds the lock.
+#[cfg(test)]
+type TestHook = Option<Box<dyn FnOnce() + Send>>;
+
+/// Unpinned builds that restart on a moving scan point before the fallback pins it.
 const BUILD_TRIES: usize = 3;
 
-fn lock_guard(m: &std::sync::Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
+fn lock_guard<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     // A panic elsewhere leaves nothing half-written here (each section is one store commit), so
     // a poisoned lock is still safe to take.
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -445,7 +454,10 @@ pub(crate) fn open(
         dir,
         access: access.clone(),
         compactor,
-        lock: Arc::new(std::sync::Mutex::new(())),
+        lock: Arc::new(std::sync::Mutex::new(false)),
+        unpinned: Arc::new(std::sync::Condvar::new()),
+        #[cfg(test)]
+        hook: Default::default(),
     };
     sm.recover(id).map_err(|e| e.to_string())?;
     // A record from before snapshot bytes were stored (0.7.1, phase 1) gets its bytes now, from
@@ -455,6 +467,10 @@ pub(crate) fn open(
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
     access.replace_revoked(a.revoked);
+    // A cut that predates this start still needs every joiner to have a compactor (`add_member`).
+    if sm.scanned().map_err(|e| e.to_string())? > 0 {
+        access.set_cut();
+    }
     Ok((LogStore { db }, sm))
 }
 
@@ -544,7 +560,12 @@ impl StateMachine {
     /// the record that says how far it went are one critical section (design 6): a build that holds
     /// the lock reads the two together.
     fn commit_applied(&self, compact: Option<u64>, mut rec: Applied) -> io::Result<Applied> {
-        let _guard = lock_guard(&self.lock);
+        // A Compact waits out a pinned build; Events applies go straight through.
+        let _guard = if compact.is_some() {
+            self.lock_unpinned()
+        } else {
+            lock_guard(&self.lock)
+        };
         if let Some(before) = compact {
             let k = self
                 .compactor
@@ -552,6 +573,7 @@ impl StateMachine {
                 .ok_or_else(|| ioe("a compaction entry reached a member with no compactor"))?;
             // Idempotent: the store makes a repeat a no-op, and a crash before this write replays the entry.
             k.compact(before)?;
+            self.access.set_cut();
         }
         rec.head = head(&self.dir)?;
         put_meta(&self.db, "applied", &rec)?;
@@ -632,6 +654,9 @@ impl StateMachine {
         snapshot: Cursor<Vec<u8>>,
     ) -> io::Result<()> {
         let data = decode(snapshot.get_ref())?;
+        // Held to the end: a build that runs beside the install waits for it (and never reads the
+        // half-compacted directory), and the install is one step to every other reader.
+        let _install = self.lock_unpinned();
         let have = head(&self.dir)?;
         if have > data.head {
             return Err(ioe("snapshot is older than this member's directory"));
@@ -753,6 +778,9 @@ impl StateMachine {
             revoked: revoked.clone(),
             compacted_before,
         };
+        if compacted_before > 0 {
+            self.access.set_cut();
+        }
         let tx = self.db.begin_write().map_err(ioe)?;
         {
             let mut t = tx.open_table(META).map_err(ioe)?;
@@ -791,53 +819,62 @@ impl StateMachine {
     /// are returned.
     fn build(&self) -> io::Result<SnapshotOf<TypeConfig, Cursor<Vec<u8>>>> {
         for _ in 0..BUILD_TRIES {
-            if let Some(snap) = self.build_once(false)? {
+            if let Some(snap) = self.build_once()? {
                 return Ok(snap);
             }
         }
-        // The last try holds the lock, so no Compact can move the scan point during it.
-        self.build_once(true)?
-            .ok_or_else(|| ioe("snapshot build could not read a stable scan point"))
+        // Still moving after the tries: pin the scan point while the pages run (the lock is not held).
+        self.build_pinned()
     }
 
-    /// One build. `locked`: the caller holds `lock` for the whole read (no restart is possible).
-    /// `Ok(None)`: the scan point moved under an unlocked read; the caller tries again.
-    fn build_once(
-        &self,
-        locked: bool,
-    ) -> io::Result<Option<SnapshotOf<TypeConfig, Cursor<Vec<u8>>>>> {
-        let _guard = locked.then(|| lock_guard(&self.lock));
+    /// Applied and the scan point, read together: a Compact moves the scan point and writes Applied
+    /// under `lock`, and an install holds it, so the pair is consistent when read under it.
+    fn applied_and_scanned(&self) -> io::Result<(Applied, u64)> {
         let a: Applied = get_meta(&self.db, "applied")?.unwrap_or_default();
-        let scanned = self.scanned()?;
-        // A cut past the head is never a valid pairing (a follower refuses it): retry, or fail loudly.
-        let events = if scanned > a.head + 1 {
-            None
-        } else {
-            self.kept_upto(a.head, scanned)?
-        };
-        let Some(events) = events else {
-            return if locked {
-                Err(ioe(format!(
-                    "snapshot build saw scan point {scanned} past applied head {} under the lock",
-                    a.head
-                )))
-            } else {
-                Ok(None)
-            };
+        Ok((a, self.scanned()?))
+    }
+
+    /// Takes the lock once no build is pinned. Installs and Compact applies come through here.
+    fn lock_unpinned(&self) -> std::sync::MutexGuard<'_, bool> {
+        let mut g = lock_guard(&self.lock);
+        while *g {
+            g = self.unpinned.wait(g).unwrap_or_else(|p| p.into_inner());
+        }
+        g
+    }
+
+    /// Pages and encodes the snapshot at `(a, scanned)`. `Ok(None)`: the scan point moved during the
+    /// pages (only possible unpinned).
+    fn encode_at(&self, a: Applied, scanned: u64) -> io::Result<Option<(SnapshotRecord, Vec<u8>)>> {
+        // A cut past head + 1 is never a valid pairing (a follower refuses it). The consistent read
+        // makes it impossible, so it is an error, not a retry.
+        if scanned > a.head + 1 {
+            return Err(ioe(format!(
+                "scan point {scanned} is past applied head {} + 1",
+                a.head
+            )));
+        }
+        let Some(events) = self.kept_upto(a.head, scanned)? else {
+            return Ok(None);
         };
         let format = snapshot_format(!a.revoked.is_empty(), scanned > 0);
         let cut = if format == 3 { scanned } else { 0 };
         let body = encode(a.head, format, cut, &a.revoked, events)?;
-        let meta = SnapshotMetaOf::<TypeConfig> {
-            last_log_id: a.log_id,
-            last_membership: a.membership,
-        };
         let rec = SnapshotRecord {
-            meta: meta.clone(),
+            meta: SnapshotMetaOf::<TypeConfig> {
+                last_log_id: a.log_id,
+                last_membership: a.membership,
+            },
             head: a.head,
             revoked: a.revoked,
             compacted_before: cut,
         };
+        Ok(Some((rec, body)))
+    }
+
+    /// Writes the record and its body, unless a newer snapshot is already stored. The caller holds
+    /// the build's exclusion (the lock for an unpinned build, the pin otherwise).
+    fn store_snapshot(&self, rec: &SnapshotRecord, body: &[u8]) -> io::Result<()> {
         // Builds run beside installs: never replace a newer record with this older one. Read and
         // write in one transaction, and compare log ids (the head does not move on a Compact).
         let tx = self.db.begin_write().map_err(ioe)?;
@@ -852,19 +889,79 @@ impl StateMachine {
                         > rec.meta.last_log_id.map(|l| l.index())
                 });
             if !newer {
-                t.insert(
-                    "snapshot",
-                    serde_json::to_vec(&rec).map_err(ioe)?.as_slice(),
-                )
-                .map_err(ioe)?;
-                t.insert(SNAPSHOT_BODY, body.as_slice()).map_err(ioe)?;
+                t.insert("snapshot", serde_json::to_vec(rec).map_err(ioe)?.as_slice())
+                    .map_err(ioe)?;
+                t.insert(SNAPSHOT_BODY, body).map_err(ioe)?;
             }
         }
         tx.commit().map_err(ioe)?;
+        Ok(())
+    }
+
+    /// One unpinned build. The lock is held only for the read and the final check; pages and
+    /// encoding run beside applies. `Ok(None)`: the scan point moved; the caller tries again.
+    fn build_once(&self) -> io::Result<Option<SnapshotOf<TypeConfig, Cursor<Vec<u8>>>>> {
+        let (a, scanned) = {
+            let _read = self.lock_unpinned();
+            self.applied_and_scanned()?
+        };
+        #[cfg(test)]
+        {
+            let hook = self.hook.lock().unwrap().take();
+            if let Some(f) = hook {
+                f();
+            }
+        }
+        let Some((rec, body)) = self.encode_at(a, scanned)? else {
+            return Ok(None);
+        };
+        {
+            // The final check: no Compact since the read (the scan point is the only thing that says so).
+            let _final = self.lock_unpinned();
+            if self.scanned()? != scanned {
+                return Ok(None);
+            }
+            self.store_snapshot(&rec, &body)?;
+        }
         Ok(Some(SnapshotOf::<TypeConfig, Cursor<Vec<u8>>> {
-            meta,
+            meta: rec.meta,
             snapshot: Cursor::new(body),
         }))
+    }
+
+    /// The fallback once the tries run out: the scan point is pinned while the pages run. The lock
+    /// is held only to read and to set the pin. A Compact apply or an install waits for the pin;
+    /// Events applies keep flowing, so the stall is at most one build's pages.
+    fn build_pinned(&self) -> io::Result<SnapshotOf<TypeConfig, Cursor<Vec<u8>>>> {
+        struct Unpin<'a>(&'a StateMachine);
+        impl Drop for Unpin<'_> {
+            fn drop(&mut self) {
+                *lock_guard(&self.0.lock) = false;
+                self.0.unpinned.notify_all();
+            }
+        }
+        let (a, scanned) = {
+            let mut pin = self.lock_unpinned();
+            let read = self.applied_and_scanned()?;
+            *pin = true;
+            read
+        };
+        let _unpin = Unpin(self);
+        #[cfg(test)]
+        {
+            let hook = self.hook.lock().unwrap().take();
+            if let Some(f) = hook {
+                f();
+            }
+        }
+        let (rec, body) = self
+            .encode_at(a, scanned)?
+            .ok_or_else(|| ioe("the scan point moved while the build was pinned"))?;
+        self.store_snapshot(&rec, &body)?;
+        Ok(SnapshotOf::<TypeConfig, Cursor<Vec<u8>>> {
+            meta: rec.meta,
+            snapshot: Cursor::new(body),
+        })
     }
 }
 
@@ -945,12 +1042,20 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         if !force {
             let me = self.clone();
             let read = off(move || {
+                // An install in progress holds the lock: defer rather than wait for it here.
+                if meta_bytes(&me.db, "installing")?.is_some() {
+                    return Ok(None);
+                }
                 let a: Applied = get_meta(&me.db, "applied")?.unwrap_or_default();
-                Ok((a, me.scanned()?))
+                Ok(Some((a, me.scanned()?)))
             })
             .await;
             let (a, scanned) = match read {
-                Ok(read) => read,
+                Ok(Some(read)) => read,
+                Ok(None) => {
+                    tracing::info!("snapshot deferred: a snapshot install is in progress");
+                    return None;
+                }
                 Err(_) => return None,
             };
             // A format 2 or 3 snapshot needs every member to read it (design 5, minimal format). A
@@ -987,9 +1092,9 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
     }
 
     /// Serves the stored bytes of the newest snapshot: they are complete, so they do not depend on
-    /// the directory after they were made. None only when no snapshot was ever made (startup; a
-    /// purged log always has one). Never builds, except for a record whose bytes are missing, which
-    /// `open` already repairs.
+    /// the directory after they were made. None when there is no stored snapshot; openraft then asks
+    /// the builder (which may defer). Never builds here: a build on the replication worker would
+    /// hold up the worker and could race an install.
     async fn get_current_snapshot(
         &mut self,
     ) -> Result<Option<SnapshotOf<TypeConfig, Self::SnapshotData>>, io::Error> {
@@ -998,8 +1103,10 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             let Some(rec) = get_meta::<SnapshotRecord>(&me.db, "snapshot")? else {
                 return Ok(None);
             };
+            // No stored bytes: openraft asks the builder for a new one (`open` repairs a record that
+            // lacks bytes, so this is only a record that was never written).
             let Some(body) = meta_bytes(&me.db, SNAPSHOT_BODY)? else {
-                return Ok(Some(me.build()?));
+                return Ok(None);
             };
             Ok(Some(SnapshotOf::<TypeConfig, Cursor<Vec<u8>>> {
                 meta: rec.meta,
@@ -2016,8 +2123,8 @@ mod cut_tests {
         store.compact(8).unwrap();
         set_applied(&sm, 2);
         assert!(
-            sm.build_once(false).unwrap().is_none(),
-            "a stale head retries"
+            sm.build_once().is_err(),
+            "a scan point past head + 1 is an error, not a retry"
         );
         assert!(
             sm.build().is_err(),
@@ -2110,5 +2217,128 @@ mod cut_tests {
             .expect_err("a cut member refuses format 2")
             .to_string();
         assert!(err.contains("refusing a format 2 snapshot"), "{err}");
+    }
+
+    #[test]
+    fn a_build_that_races_an_apply_retries_and_never_pairs_a_cut_past_its_head() {
+        // A hook runs between the build's read and its pages: an apply then commits 10 events and
+        // a Compact past the old head. The build must retry and return the new pairing.
+        let t = tempfile::tempdir().unwrap();
+        let (store, sm) = fresh(t.path());
+        let mut evs = history(30);
+        let tail = evs.split_off(20);
+        store.commit_batch(evs).unwrap();
+        set_applied(&sm, 20);
+        let (s2, sm2) = (store.clone(), sm.clone());
+        *sm.hook.lock().unwrap() = Some(Box::new(move || {
+            s2.commit_batch(tail).unwrap();
+            sm2.commit_applied(Some(25), Applied::default()).unwrap();
+        }));
+        let snap = sm.build().unwrap();
+        let d = decode(&snap.snapshot.get_ref().clone()).unwrap();
+        assert_eq!((d.head, d.compacted_before), (30, 25));
+        assert!(d.compacted_before <= d.head + 1);
+    }
+
+    #[test]
+    fn events_apply_while_a_fallback_build_is_pinned_and_a_compact_waits() {
+        // The fallback pins the scan point and pages with the lock released. While the build is
+        // parked in its pages an Events apply goes through, and a Compact apply waits for the pin.
+        let t = tempfile::tempdir().unwrap();
+        let (store, sm) = fresh(t.path());
+        store.commit_batch(history(30)).unwrap();
+        set_applied(&sm, 20);
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        *sm.hook.lock().unwrap() = Some(Box::new(move || {
+            parked_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+        }));
+        let build_sm = sm.clone();
+        let build = std::thread::spawn(move || build_sm.build_pinned().unwrap());
+        parked_rx.recv().unwrap();
+        let long = std::time::Duration::from_secs(10);
+
+        let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+        let ev_sm = sm.clone();
+        std::thread::spawn(move || {
+            ev_sm.commit_applied(None, Applied::default()).unwrap();
+            ev_tx.send(()).unwrap();
+        });
+        ev_rx
+            .recv_timeout(long)
+            .expect("an Events apply must not wait for a pinned build");
+
+        let (c_tx, c_rx) = std::sync::mpsc::channel();
+        let c_sm = sm.clone();
+        std::thread::spawn(move || {
+            c_sm.commit_applied(Some(25), Applied::default()).unwrap();
+            c_tx.send(()).unwrap();
+        });
+        assert!(
+            c_rx.recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "a Compact apply must wait for the pin"
+        );
+        go_tx.send(()).unwrap();
+        let snap = build.join().unwrap();
+        c_rx.recv_timeout(long)
+            .expect("the Compact applies once the pin clears");
+        let d = decode(&snap.snapshot.get_ref().clone()).unwrap();
+        assert_eq!((d.head, d.compacted_before), (20, 0));
+        assert_eq!(store.compacted_scanned().unwrap(), 25);
+    }
+
+    #[test]
+    fn a_build_beside_a_far_behind_install_waits_and_stays_consistent() {
+        // Leader: 2500 events, cut at 2100 (three windows). Follower: empty, installs the snapshot
+        // while a builder runs on the same state machine. Both must finish, with the install's lock
+        // hold time printed for the record.
+        let evs = history(2500);
+        let head = evs.len() as u64;
+        let t = tempfile::tempdir().unwrap();
+        let (ls, lsm) = fresh(&t.path().join("leader"));
+        ls.commit_batch(evs).unwrap();
+        set_applied(&lsm, head);
+        ls.compact(2100).unwrap();
+        let snap = lsm.build().unwrap();
+        let bytes = snap.snapshot.get_ref().clone();
+        let leader_kept = kept(&ls);
+
+        let (fs, fsm) = fresh(&t.path().join("follower"));
+        let (install_took, builds) = std::thread::scope(|s| {
+            let fsm = &fsm;
+            let bytes = bytes.clone();
+            let install = s.spawn(move || {
+                let t0 = std::time::Instant::now();
+                fsm.install(Default::default(), Cursor::new(bytes)).unwrap();
+                t0.elapsed()
+            });
+            let builder = s.spawn(move || {
+                let mut built = 0;
+                for _ in 0..20 {
+                    let snap = fsm.build().unwrap();
+                    let d = decode(&snap.snapshot.get_ref().clone()).unwrap();
+                    assert!(
+                        d.compacted_before <= d.head + 1,
+                        "cut {} head {}",
+                        d.compacted_before,
+                        d.head
+                    );
+                    built += 1;
+                }
+                built
+            });
+            (install.join().unwrap(), builder.join().unwrap())
+        });
+        eprintln!(
+            "install (lock held end to end, {head} events, 3 windows): {install_took:?}; {builds} builds beside it"
+        );
+        assert_eq!(
+            kept(&fs),
+            leader_kept,
+            "the follower holds the leader's kept history"
+        );
+        assert_eq!(fs.compacted_scanned().unwrap(), 2100);
     }
 }
