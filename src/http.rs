@@ -372,19 +372,19 @@ fn inconsistent_snapshot(
         .then(|| format!("snapshot last log id {last} is beyond the leadership of vote {vote}"))
 }
 
-/// Test-only pause point in `snapshot`: after its check and before the install, it signals
-/// `reached` and waits for `release`. Set by a unit test, and only ever set by that test.
-/// Test hook: holds each snapshot install this long, inside the append gate. Zero in production.
+/// Test hook: milliseconds each snapshot install waits inside the append gate. Zero in production.
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub static INSTALL_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Microseconds the last snapshot install held the append gate (appends wait for it). Read by tests.
+/// Test hook: microseconds the last snapshot install held the append gate.
 #[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub static LAST_SNAPSHOT_HOLD_MICROS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
+/// Test-only pause point in `snapshot`: after its check and before the install, it signals
+/// `reached` and waits for `release`. Set by a unit test, and only ever set by that test.
 #[cfg(test)]
 pub(crate) static SNAPSHOT_WINDOW: std::sync::Mutex<
     Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
@@ -426,7 +426,8 @@ async fn snapshot(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
         }
         // A compacted member cannot take a format 1 or 2 snapshot: install would refuse it as a fatal
         // error. Refuse here (422) and keep the member running. Install keeps the same check, since
-        // the cut can land after this read.
+        // the cut can land after this read. `Access::scanned` reads 0 when no store scan point is set,
+        // so this precheck can be weaker than install's check; install is the backstop.
         if s.access.scanned() > 0 {
             let refused = match crate::store::body_format(b.data.as_bytes()) {
                 Ok(f) if f >= 3 => None,

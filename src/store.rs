@@ -1721,6 +1721,7 @@ mod cut_tests {
     use super::*;
     use crate::Member;
     use openraft::Membership;
+    use openraft::vote::RaftLeaderId;
     use std::collections::BTreeMap;
     use talaan_core::{Entry, EntryStore, EventKind, PendingEvent};
     use talaan_store_redb::RedbStore;
@@ -2002,6 +2003,56 @@ mod cut_tests {
             after_cut,
             "the next build replaces the stored bytes"
         );
+    }
+
+    /// A log id at `index`, the shape `Applied` carries.
+    fn lid(index: u64) -> LogIdOf<TypeConfig> {
+        openraft::LogId::new(
+            openraft::impls::leader_id_std::LeaderId::new(1, 1).to_committed(),
+            index,
+        )
+    }
+
+    #[test]
+    fn a_pre_cut_snapshot_sits_below_the_cut_so_a_member_past_the_cut_never_needs_it() {
+        // Liveness: a leader keeps serving a stored pre-cut (format 1) snapshot until a policy build
+        // replaces it. That snapshot can only be sent to a member below its index. A member that is
+        // cut has applied the Compact at index C or installed a snapshot taken after it, so its
+        // applied index is at least C, above the stored index X < C.
+        let t = tempfile::tempdir().unwrap();
+        let (store, sm) = fresh(t.path());
+        store.commit_batch(history(30)).unwrap();
+        let applied = |index: u64| Applied {
+            log_id: Some(lid(index)),
+            membership: Default::default(),
+            head: 30,
+            revoked: BTreeSet::new(),
+        };
+        put_meta(&sm.db, "applied", &applied(30)).unwrap();
+        sm.build().unwrap();
+        assert_eq!(
+            decode(&body_of(&sm)).unwrap().format,
+            1,
+            "stored before the cut"
+        );
+        let stored = get_meta::<SnapshotRecord>(&sm.db, "snapshot")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.meta.last_log_id, Some(lid(30)));
+
+        // The cut is applied at index 31: the stored snapshot is now pre-cut and below the cut.
+        store.compact(10).unwrap();
+        put_meta(&sm.db, "applied", &applied(31)).unwrap();
+        assert_eq!(
+            decode(&body_of(&sm)).unwrap().format,
+            1,
+            "serving never rebuilds: the stale bytes are still the stored ones"
+        );
+        let cut_at = 31;
+        assert!(stored.meta.last_log_id.unwrap().index() < cut_at);
+        // A member that applied the cut is at 31 or later, so it is past the stored snapshot.
+        let applied_now = get_meta::<Applied>(&sm.db, "applied").unwrap().unwrap();
+        assert!(applied_now.log_id.unwrap().index() >= cut_at);
     }
 
     #[test]

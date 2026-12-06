@@ -12,11 +12,18 @@ use talaan_core::{Directory, Entry, EntryStore, Principal};
 use talaan_raft::{Cluster, Compact, Compactor, Member, TalaanRaft, http::HttpNetwork};
 use talaan_store_redb::RedbStore;
 
+/// Serializes the tests in this binary: the install hooks are process-wide statics.
+static HOOKS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Every node started by the running test, for the watchdog's dump (run with --test-threads=1).
 static REGISTRY: std::sync::Mutex<Vec<(u64, TalaanRaft)>> = std::sync::Mutex::new(Vec::new());
 
 /// Runs one test body under a deadline. On timeout it prints each node's state, then panics.
 async fn within<F: std::future::Future<Output = ()>>(name: &str, body: F) {
+    // The install hooks are process-wide: one test at a time, so none sees another's delay.
+    let _serial = HOOKS.lock().await;
+    #[cfg(feature = "test-hooks")]
+    talaan_raft::http::INSTALL_DELAY_MS.store(0, std::sync::atomic::Ordering::SeqCst);
     REGISTRY.lock().unwrap().clear();
     if tokio::time::timeout(Duration::from_secs(60), body)
         .await
@@ -500,19 +507,36 @@ async fn a_three_member_leader_keeps_its_term_while_a_member_installs() {
                 .await
                 .expect("member 2 joins");
             let before = a.raft.metrics().borrow_watched().clone();
-            // Member 3 installs the cut snapshot with a 1 s hold inside the append gate.
+            let c_before = c.raft.metrics().borrow_watched().clone();
+            // Member 3 installs the cut snapshot with a 1 s hold inside the append gate. Sample it
+            // mid-hold: its term and vote must not move while the install is held.
             talaan_raft::http::INSTALL_DELAY_MS.store(1000, std::sync::atomic::Ordering::SeqCst);
             let t0 = Instant::now();
-            talaan_raft::add_member(&a.raft, &access, 3, member(&c, 3), true)
-                .await
+            let (raft, acc, mem) = (a.raft.clone(), access.clone(), member(&c, 3));
+            let join = tokio::spawn(async move {
+                talaan_raft::add_member(&raft, &acc, 3, mem, true).await
+            });
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let c_held = c.raft.metrics().borrow_watched().clone();
+            assert_eq!(count(&c.dir), 0, "member 3 is still inside the held install");
+            join.await
+                .unwrap()
                 .expect("member 3 joins through a delayed install");
             let took = t0.elapsed();
             talaan_raft::http::INSTALL_DELAY_MS.store(0, std::sync::atomic::Ordering::SeqCst);
             wait_count(&c, 300).await;
             let after = a.raft.metrics().borrow_watched().clone();
+            let c_after = c.raft.metrics().borrow_watched().clone();
             eprintln!(
-                "INSTALL with a 1 s hold: join took {took:?}; leader {:?} term {}",
-                after.current_leader, after.current_term
+                "INSTALL with a 1 s hold: join took {took:?}; leader {:?} term {}; member 3 term {} -> held {} -> after {}, vote {:?} -> {:?} -> {:?}",
+                after.current_leader,
+                after.current_term,
+                c_before.current_term,
+                c_held.current_term,
+                c_after.current_term,
+                c_before.vote,
+                c_held.vote,
+                c_after.vote
             );
             assert!(
                 took >= Duration::from_secs(1),
@@ -522,6 +546,15 @@ async fn a_three_member_leader_keeps_its_term_while_a_member_installs() {
                 (after.current_leader, after.current_term),
                 (before.current_leader, before.current_term),
                 "the leader and term held through the install"
+            );
+            // Mid-hold the member's term already reached the leader's (the leader's vote arrives on
+            // a replication RPC, not in the held snapshot), so "unchanged" is the wrong claim. The
+            // claim that matters: it never ran past the leader's term on its own.
+            assert!(
+                c_held.current_term <= after.current_term,
+                "the installing member's term passed the leader's: {} > {}",
+                c_held.current_term,
+                after.current_term
             );
         },
     )
