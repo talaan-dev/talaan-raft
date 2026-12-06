@@ -27,7 +27,7 @@ x509-parser = "0.18.1"
 tracing = "0.1.44"
 
 [dev-dependencies]
-talaan-store-redb = { git = "https://github.com/talaan-dev/talaan-store-redb", rev = "29e074e2af771f75c0a6cad2df639e356172d379" }
+talaan-store-redb = { git = "https://github.com/talaan-dev/talaan-store-redb", rev = "0de3731a934361d41d3dc342c6826b2a1d155f8a" }
 tempfile = "3.27.0"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 openraft = { version = "0.10.1", default-features = false, features = ["tokio-rt", "serde", "type-alias"] }
