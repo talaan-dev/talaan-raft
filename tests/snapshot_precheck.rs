@@ -4,7 +4,7 @@
 
 use openraft::Vote;
 use openraft::alias::{LogIdOf, SnapshotMetaOf, SnapshotOf, VoteOf};
-use openraft::raft::AppendEntriesRequest;
+use openraft::raft::{AppendEntriesRequest, SnapshotResponse, VoteRequest};
 use openraft::rt::WatchReceiver;
 use openraft::vote::RaftLeaderId;
 use openraft::{LogId, impls::leader_id_std::LeaderId};
@@ -259,4 +259,115 @@ async fn a_concurrent_append_and_snapshot_both_complete() {
         snapshot_res.1
     );
     assert_eq!(append_res.0, reqwest::StatusCode::OK, "{}", append_res.1);
+}
+
+/// A snapshot whose vote is lower than the member's current vote is not checked: openraft rejects
+/// that vote and replies with the higher one, so a deposed leader learns it lost leadership. The
+/// snapshot here is inconsistent (its log id is beyond the vote's leader) and would be refused if
+/// the vote were accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lower_vote_passes_through_and_gets_the_higher_vote() {
+    let tmp_a = tempfile::tempdir().unwrap();
+    let (_cluster_a, raft_a, snap) = leader_with_snapshot(tmp_a.path()).await;
+    let term = raft_a
+        .metrics()
+        .borrow_watched()
+        .clone()
+        .vote
+        .leader_id()
+        .term();
+    let data = String::from_utf8(snap.snapshot.into_inner()).unwrap();
+
+    let tmp_b = tempfile::tempdir().unwrap();
+    let cluster_b = Cluster::new(2).with_release("0.7.0", "0.7.0");
+    let raft_b = cluster_b
+        .start(
+            directory(&cluster_b, tmp_b.path()),
+            tmp_b.path(),
+            LocalNetwork::default(),
+        )
+        .await
+        .unwrap();
+    let base_b = serve(&raft_b, &cluster_b).await;
+
+    // Member 2 takes a higher vote from a candidate at term + 5.
+    let higher: VoteOf<TypeConfig> = Vote::new(term + 5, 2);
+    let (status, text) = post(
+        &base_b,
+        "/raft/vote",
+        &VoteRequest::<TypeConfig> {
+            vote: higher.clone(),
+            last_log_id: None,
+            leadership_transfer_from: None,
+        },
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{text}");
+
+    // The leader's old, lower vote, with a snapshot beyond that leader's vote.
+    let mut meta = snap.meta.clone();
+    meta.last_log_id = Some(log_id(term + 1, 1));
+    let (status, text) = post(
+        &base_b,
+        "/raft/snapshot",
+        &Body {
+            vote: Vote::new_committed(term, 1),
+            meta,
+            data,
+        },
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::OK, "{text}");
+    let resp: SnapshotResponse<TypeConfig> = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        resp.vote, higher,
+        "the reply carries the member's higher vote"
+    );
+
+    let running = raft_b.metrics().borrow_watched().clone().running_state;
+    assert!(running.is_ok(), "{running:?}");
+}
+
+/// An uncommitted vote is refused before it reaches openraft, whose install path expects a
+/// committed vote from the leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_uncommitted_vote_is_refused() {
+    let tmp_a = tempfile::tempdir().unwrap();
+    let (_cluster_a, raft_a, snap) = leader_with_snapshot(tmp_a.path()).await;
+    let term = raft_a
+        .metrics()
+        .borrow_watched()
+        .clone()
+        .vote
+        .leader_id()
+        .term();
+    let data = String::from_utf8(snap.snapshot.into_inner()).unwrap();
+
+    let tmp_b = tempfile::tempdir().unwrap();
+    let cluster_b = Cluster::new(2).with_release("0.7.0", "0.7.0");
+    let raft_b = cluster_b
+        .start(
+            directory(&cluster_b, tmp_b.path()),
+            tmp_b.path(),
+            LocalNetwork::default(),
+        )
+        .await
+        .unwrap();
+    let base_b = serve(&raft_b, &cluster_b).await;
+
+    let (status, text) = post(
+        &base_b,
+        "/raft/snapshot",
+        &Body {
+            vote: Vote::new(term, 1),
+            meta: snap.meta.clone(),
+            data,
+        },
+    )
+    .await;
+    assert_eq!(status, reqwest::StatusCode::UNPROCESSABLE_ENTITY, "{text}");
+    assert!(text.contains("not committed"), "{text}");
+
+    let running = raft_b.metrics().borrow_watched().clone().running_state;
+    assert!(running.is_ok(), "{running:?}");
 }
