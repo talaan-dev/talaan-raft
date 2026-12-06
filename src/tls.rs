@@ -44,9 +44,11 @@ pub fn server_config(
     Ok(cfg)
 }
 
-/// Read a member identity from a verified leaf certificate. It needs exactly one URI SAN of the form
-/// `urn:talaan:<cluster_id>:member:<id>`, where `<id>` is a decimal u64 with no sign and no leading
-/// zeros. Anything else is refused, and the error names the problem.
+/// Read a member identity from a verified leaf certificate. The SANs must be exactly one URI SAN of the
+/// form `urn:talaan:<cluster_id>:member:<id>`, where `<id>` is a decimal u64 with no sign and no
+/// leading zeros, plus any number of DNS SANs (the `raft_url` host). Any other SAN type (IP, email,
+/// otherName, directoryName, registeredID, ...) is refused, and so is a certificate with no URI SAN.
+/// The error names the problem.
 pub fn peer_identity(cluster_id: &str, leaf: &CertificateDer<'_>) -> Result<PeerIdentity, String> {
     let (_, cert) = X509Certificate::from_der(leaf.as_ref())
         .map_err(|e| format!("client certificate is not X.509: {e}"))?;
@@ -54,22 +56,45 @@ pub fn peer_identity(cluster_id: &str, leaf: &CertificateDer<'_>) -> Result<Peer
         .subject_alternative_name()
         .map_err(|e| format!("client certificate SAN: {e}"))?
         .ok_or("client certificate has no subject alternative name")?;
-    let mut uris = san.value.general_names.iter().filter_map(|n| match n {
-        GeneralName::URI(u) => Some(*u),
-        _ => None,
-    });
-    let uri = match (uris.next(), uris.next()) {
-        (Some(u), None) => u,
-        _ => return Err("client certificate needs exactly one URI SAN".into()),
-    };
-    if san.value.general_names.len() != 1 {
-        return Err("client certificate needs exactly one SAN".into());
+    let mut uri = None;
+    for name in &san.value.general_names {
+        match name {
+            GeneralName::URI(u) => {
+                if uri.replace(*u).is_some() {
+                    return Err("client certificate needs exactly one URI SAN".into());
+                }
+            }
+            GeneralName::DNSName(_) => {}
+            other => {
+                return Err(format!(
+                    "client certificate SAN of type {} is not allowed; a member certificate carries one URI SAN and DNS names",
+                    san_kind(other)
+                ));
+            }
+        }
     }
+    let uri = uri.ok_or("client certificate needs exactly one URI SAN")?;
     let id = parse_member_uri(cluster_id, uri)?;
     Ok(PeerIdentity {
         id,
         not_after: cert.validity().not_after.timestamp(),
     })
+}
+
+/// The SAN type's name, for the refusal message.
+fn san_kind(name: &GeneralName<'_>) -> &'static str {
+    match name {
+        GeneralName::OtherName(..) => "otherName",
+        GeneralName::RFC822Name(_) => "email",
+        GeneralName::DNSName(_) => "DNS",
+        GeneralName::X400Address(_) => "x400Address",
+        GeneralName::DirectoryName(_) => "directoryName",
+        GeneralName::EDIPartyName(_) => "ediPartyName",
+        GeneralName::URI(_) => "URI",
+        GeneralName::IPAddress(_) => "IP",
+        GeneralName::RegisteredID(_) => "registeredID",
+        GeneralName::Invalid(..) => "invalid",
+    }
 }
 
 /// `urn:talaan:<cluster_id>:member:<id>` to `<id>`.
@@ -174,14 +199,36 @@ mod tests {
     }
 
     #[test]
+    fn a_member_leaf_takes_its_uri_and_any_dns_names() {
+        let id = peer_identity(C, &san_fixture("uri_and_dns")).unwrap();
+        assert_eq!(id.id, 7);
+    }
+
+    #[test]
     fn a_certificate_with_any_other_san_shape_is_refused() {
-        // Two URIs, a URI with a DNS name, the same URI twice, and no SAN at all: each is refused.
-        for name in ["two_uri", "uri_and_dns", "dup_uri", "no_san"] {
+        // Two URIs, the same URI twice, no SAN at all, DNS only (no URI), a URI with an IP or an
+        // email, each is refused.
+        for name in [
+            "two_uri",
+            "dup_uri",
+            "no_san",
+            "dns_only",
+            "uri_and_ip",
+            "uri_and_email",
+        ] {
             assert!(
                 peer_identity(C, &san_fixture(name)).is_err(),
                 "{name} must be refused"
             );
         }
+    }
+
+    #[test]
+    fn a_refused_san_names_its_type() {
+        let err = peer_identity(C, &san_fixture("uri_and_ip")).unwrap_err();
+        assert!(err.contains("IP"), "{err}");
+        let err = peer_identity(C, &san_fixture("uri_and_email")).unwrap_err();
+        assert!(err.contains("email"), "{err}");
     }
 
     #[test]
