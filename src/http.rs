@@ -38,9 +38,11 @@ struct Srv {
     access: Arc<Access>,
     /// Reads a joiner's release before it is added.
     client: reqwest::Client,
-    /// Held by `append` across `append_entries` and by `snapshot` across its committed-log-id
-    /// check and install, so an append cannot move the committed log id between them. It covers
-    /// only requests that arrive over HTTP; a member reached in-process bypasses it.
+    /// Held by `append` across `append_entries` and by `snapshot` from before its body is parsed
+    /// through its check and install, so an append cannot move the committed log id between them.
+    /// While a snapshot installs, appends queue behind it, and the leader's append timeout can
+    /// fire; the leader retries. It covers only requests that arrive over HTTP; a member reached
+    /// in-process bypasses it.
     log_gate: tokio::sync::Mutex<()>,
 }
 
@@ -288,31 +290,59 @@ fn inconsistent_snapshot(
         .then(|| format!("snapshot last log id {last} is beyond the leadership of vote {vote}"))
 }
 
+/// Test-only pause point in `snapshot`: after its check and before the install, it signals
+/// `reached` and waits for `release`. Set by a unit test, and only ever set by that test.
+#[cfg(test)]
+pub(crate) static SNAPSHOT_WINDOW: std::sync::Mutex<
+    Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+> = std::sync::Mutex::new(None);
+
 async fn snapshot(State(s): State<Arc<Srv>>, h: HeaderMap, body: Bytes) -> Response {
+    if !authorized(&s, &h) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    // Taken before the body is parsed, so a queued request holds only its raw bytes.
+    let _gate = s.log_gate.lock().await;
     let b: SnapshotBody = match parse(&s, &h, &body) {
         Ok(b) => b,
         Err(r) => return r,
     };
-    // Held from the committed read to the install: `append` takes the same gate, so the committed
-    // log id cannot move in between. Snapshots are rare, so appends waiting on this is acceptable.
-    let _gate = s.log_gate.lock().await;
-    // Read from RaftCore, not from the metrics watch, which can lag behind the committed log id.
-    let committed = match s
+    // One read of RaftCore gives the vote and the committed log id together. Both are read from
+    // RaftCore, not the metrics watch, which can lag behind it.
+    let (current, committed) = match s
         .raft
-        .with_raft_state(|st| st.local_committed().cloned())
+        .with_raft_state(|st| (*st.vote_ref(), st.local_committed().cloned()))
         .await
     {
-        Ok(c) => c,
+        Ok(v) => v,
         Err(e) => return (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response(),
     };
-    if let Some(why) = inconsistent_snapshot(&b.vote, &b.meta, committed.as_ref()) {
-        tracing::warn!("refusing snapshot: {why}");
-        return (StatusCode::UNPROCESSABLE_ENTITY, why).into_response();
+    // openraft accepts a vote at or above its current one, and only an accepted vote reaches the
+    // install asserts. A lower vote passes through, so openraft replies with the higher vote and a
+    // deposed leader steps down.
+    if b.vote >= current {
+        if !b.vote.is_committed() {
+            let why = "vote is not committed".to_string();
+            tracing::warn!("refusing snapshot: {why}");
+            return (StatusCode::UNPROCESSABLE_ENTITY, why).into_response();
+        }
+        if let Some(why) = inconsistent_snapshot(&b.vote, &b.meta, committed.as_ref()) {
+            tracing::warn!("refusing snapshot: {why}");
+            return (StatusCode::UNPROCESSABLE_ENTITY, why).into_response();
+        }
     }
     let snap = SnapshotOf::<TypeConfig, Cursor<Vec<u8>>> {
         meta: b.meta,
         snapshot: Cursor::new(b.data.into_bytes()),
     };
+    #[cfg(test)]
+    {
+        let window = SNAPSHOT_WINDOW.lock().unwrap().clone();
+        if let Some((reached, release)) = window {
+            reached.notify_one();
+            release.notified().await;
+        }
+    }
     reply(s.raft.install_full_snapshot(b.vote, snap).await)
 }
 
@@ -547,5 +577,222 @@ mod append_ttl_tests {
         // Never shorter than what openraft asked for.
         let long = Duration::from_secs(2);
         assert_eq!(append_ttl(true, long), long);
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    //! The check-to-install window in `snapshot`: an append that lands there must not change the
+    //! committed log id that the check read. Runs only in this crate's unit-test build, where
+    //! `SNAPSHOT_WINDOW` exists.
+
+    use super::SNAPSHOT_WINDOW;
+    use crate::{Cluster, Member, TalaanRaft, local::LocalNetwork};
+    use openraft::alias::{LogIdOf, SnapshotMetaOf, VoteOf};
+    use openraft::impls::leader_id_std::LeaderId;
+    use openraft::rt::WatchReceiver;
+    use openraft::vote::RaftLeaderId;
+    use openraft::{LogId, Vote};
+    use serde::Serialize;
+    use std::collections::BTreeMap;
+    use std::io::Cursor;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use talaan_core::Directory;
+    use tokio::sync::Notify;
+
+    const SECRET: &str = "s3cret-snapshot-window";
+    const SUFFIX: &str = "dc=example,dc=org";
+
+    #[derive(Serialize)]
+    struct Body {
+        vote: VoteOf<crate::TypeConfig>,
+        meta: SnapshotMetaOf<crate::TypeConfig>,
+        data: String,
+    }
+
+    #[derive(Serialize)]
+    struct AppendBody {
+        vote: VoteOf<crate::TypeConfig>,
+        prev_log_id: Option<LogIdOf<crate::TypeConfig>>,
+        entries: Vec<openraft::alias::EntryOf<crate::TypeConfig>>,
+        leader_commit: Option<LogIdOf<crate::TypeConfig>>,
+    }
+
+    fn lid(term: u64, index: u64) -> LogIdOf<crate::TypeConfig> {
+        LogId::new(LeaderId::new(term, 1).to_committed(), index)
+    }
+
+    fn member(id: u64) -> Member {
+        Member {
+            raft_url: format!("local://{id}"),
+            ldap_url: format!("ldap://n{id}:389"),
+            api_url: format!("http://n{id}:8080"),
+        }
+    }
+
+    fn directory(cluster: &Cluster, tmp: &std::path::Path) -> Arc<Directory> {
+        let store = talaan_store_redb::RedbStore::open(&tmp.join("talaan.redb")).unwrap();
+        Arc::new(
+            Directory::new(
+                Arc::new(store),
+                vec![],
+                SUFFIX,
+                "cn=admin,dc=example,dc=org",
+                "pw",
+            )
+            .unwrap()
+            .with_consensus(cluster.consensus()),
+        )
+    }
+
+    async fn serve(raft: &TalaanRaft, cluster: &Cluster) -> String {
+        let app = super::router(raft.clone(), SECRET.to_string(), cluster.access());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    async fn post<T: Serialize>(base: &str, path: &str, body: &T) -> (reqwest::StatusCode, String) {
+        let resp = reqwest::Client::new()
+            .post(format!("{base}{path}"))
+            .bearer_auth(SECRET)
+            .json(body)
+            .send()
+            .await
+            .unwrap();
+        (resp.status(), resp.text().await.unwrap())
+    }
+
+    /// Member 1 leads a one-member cluster and has built a snapshot.
+    async fn leader_with_snapshot(
+        tmp: &std::path::Path,
+    ) -> (
+        Cluster,
+        TalaanRaft,
+        openraft::alias::SnapshotOf<crate::TypeConfig, Cursor<Vec<u8>>>,
+    ) {
+        let cluster = Cluster::new(1).with_release("0.7.0", "0.7.0");
+        let net = LocalNetwork::default();
+        let raft = cluster
+            .start(directory(&cluster, tmp), tmp, net.clone())
+            .await
+            .unwrap();
+        net.add(1, raft.clone());
+        cluster
+            .form(BTreeMap::from([(1, member(1))]))
+            .await
+            .unwrap();
+        let start = Instant::now();
+        while crate::status(&raft).leader != Some(1) {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "no leader elected"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        raft.trigger().snapshot().await.unwrap();
+        let snap = loop {
+            if let Some(s) = raft.get_snapshot().await.unwrap() {
+                break s;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "no snapshot built"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        (cluster, raft, snap)
+    }
+
+    /// An append that lands between `snapshot`'s check and its install must wait for the install:
+    /// the check read the committed log id before the append, so an append that committed index 1
+    /// first would make the install assert (the snapshot is at index 1 with a later term).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_append_in_the_window_waits_for_the_install() {
+        let tmp_a = tempfile::tempdir().unwrap();
+        let (_cluster_a, raft_a, snap) = leader_with_snapshot(tmp_a.path()).await;
+        let term = raft_a.metrics().borrow_watched().vote.leader_id().term();
+        let data = String::from_utf8(snap.snapshot.into_inner()).unwrap();
+
+        let tmp_b = tempfile::tempdir().unwrap();
+        let cluster_b = Cluster::new(2).with_release("0.7.0", "0.7.0");
+        let raft_b = cluster_b
+            .start(
+                directory(&cluster_b, tmp_b.path()),
+                tmp_b.path(),
+                LocalNetwork::default(),
+            )
+            .await
+            .unwrap();
+        let base_b = serve(&raft_b, &cluster_b).await;
+
+        // The snapshot is at index 1 of term T+1, under the committed vote T+1. The append carries
+        // the blank entry (T, 1) and commits it. Installed over a committed (T, 1), the snapshot
+        // would be greater at the same index.
+        let vote_snap: VoteOf<crate::TypeConfig> = Vote::new_committed(term + 1, 1);
+        let vote_append: VoteOf<crate::TypeConfig> = Vote::new_committed(term, 1);
+        let mut meta = snap.meta.clone();
+        meta.last_log_id = Some(lid(term + 1, 1));
+        let snap_body = Body {
+            vote: vote_snap,
+            meta,
+            data,
+        };
+        let append_body = AppendBody {
+            vote: vote_append,
+            prev_log_id: None,
+            entries: vec![openraft::Entry {
+                log_id: lid(term, 1),
+                payload: openraft::EntryPayload::Blank,
+            }],
+            leader_commit: Some(lid(term, 1)),
+        };
+
+        let reached = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        *SNAPSHOT_WINDOW.lock().unwrap() = Some((reached.clone(), release.clone()));
+
+        let snap_task = {
+            let base = base_b.clone();
+            tokio::spawn(async move { post(&base, "/raft/snapshot", &snap_body).await })
+        };
+        tokio::time::timeout(Duration::from_secs(20), reached.notified())
+            .await
+            .expect("the snapshot never reached its window");
+
+        let mut append_task = {
+            let base = base_b.clone();
+            tokio::spawn(async move { post(&base, "/raft/append", &append_body).await })
+        };
+        // With the gate, the append waits for the install. Finishing here means it ran in the
+        // window, which is the failure this test exists to catch.
+        if tokio::time::timeout(Duration::from_millis(800), &mut append_task)
+            .await
+            .is_ok()
+        {
+            panic!("the append ran inside the snapshot's check-to-install window");
+        }
+
+        release.notify_one();
+        *SNAPSHOT_WINDOW.lock().unwrap() = None;
+
+        let (snap_status, snap_text) = tokio::time::timeout(Duration::from_secs(20), snap_task)
+            .await
+            .expect("the snapshot did not finish after release")
+            .unwrap();
+        assert_eq!(snap_status, reqwest::StatusCode::OK, "{snap_text}");
+        let running = raft_b.metrics().borrow_watched().clone().running_state;
+        assert!(running.is_ok(), "{running:?}");
+
+        let (append_status, append_text) =
+            tokio::time::timeout(Duration::from_secs(20), append_task)
+                .await
+                .expect("the append did not finish after the install")
+                .unwrap();
+        assert_eq!(append_status, reqwest::StatusCode::OK, "{append_text}");
     }
 }
