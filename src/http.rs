@@ -207,6 +207,15 @@ pub(crate) async fn require_bearer(
     next.run(req).await
 }
 
+/// Sends `Authorization: Bearer <secret>`, or no header when `secret` is empty (a certificate-only member).
+pub(crate) fn with_secret(req: reqwest::RequestBuilder, secret: &str) -> reqwest::RequestBuilder {
+    if secret.is_empty() {
+        req
+    } else {
+        req.bearer_auth(secret)
+    }
+}
+
 /// The request carries `Authorization: Bearer <secret>` (compared in constant time).
 pub(crate) fn bearer_ok(secret: &str, h: &HeaderMap) -> bool {
     let given = h
@@ -467,17 +476,20 @@ pub fn client_builder_with_identity(
 }
 
 impl HttpNetwork {
+    /// An empty secret sends no Authorization header (for certificate-only members).
     pub fn new(secret: String) -> Self {
         Self::with_ca(secret, None).expect("a client without a CA always builds")
     }
 
-    /// Like `new`, verifying members' `https://` raft URLs against `ca_pem` only.
+    /// Like `new`, verifying members' `https://` raft URLs against `ca_pem` only. An empty secret
+    /// sends no Authorization header (for certificate-only members).
     pub fn with_ca(secret: String, ca_pem: Option<&[u8]>) -> Result<Self, String> {
         Self::with_identity(secret, ca_pem, None)
     }
 
     /// Like `with_ca`, presenting `identity` (this member's certificate and key) to the peers that ask for
-    /// one. Only the certificate mode needs it; `None` is `with_ca`.
+    /// one. Only the certificate mode needs it; `None` is `with_ca`. An empty secret sends no
+    /// Authorization header (for certificate-only members).
     pub fn with_identity(
         secret: String,
         ca_pem: Option<&[u8]>,
@@ -520,11 +532,8 @@ impl HttpClient {
     ) -> Result<T, Fail> {
         let body = serde_json::to_vec(body).map_err(|e| Fail::Other(e.to_string()))?;
         let size = body.len();
-        let r = self
-            .net
-            .client
-            .post(format!("{}/raft/{path}", self.base))
-            .bearer_auth(&self.net.secret)
+        let req = self.net.client.post(format!("{}/raft/{path}", self.base));
+        let r = with_secret(req, &self.net.secret)
             .header(header::CONTENT_TYPE, "application/json")
             .timeout(ttl)
             .body(body)
@@ -657,6 +666,153 @@ mod secret_tests {
             !bearer_ok("", &with("Bearer ")),
             "an empty secret never matches"
         );
+    }
+
+    const T: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// A listener that answers every request `200 null` and returns each request head (the body is read
+    /// in full first, so the client sees a clean answer). Returns its base URL and the heads.
+    async fn recorder() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let heads = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = heads.clone();
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if tcp.read_exact(&mut byte).await.is_err() {
+                        break;
+                    }
+                    head.push(byte[0]);
+                }
+                let text = String::from_utf8_lossy(&head).into_owned();
+                let len: usize = text
+                    .lines()
+                    .find_map(|l| {
+                        l.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|v| v.trim().parse().unwrap())
+                    })
+                    .unwrap_or(0);
+                let mut body = vec![0u8; len];
+                let _ = tcp.read_exact(&mut body).await;
+                log.lock().unwrap().push(text);
+                let _ = tcp
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull")
+                    .await;
+            }
+        });
+        (url, heads)
+    }
+
+    /// The values of the Authorization headers in a recorded request head.
+    fn authorization_values(head: &str) -> Vec<&str> {
+        head.lines()
+            .filter(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+            .map(|l| l["authorization:".len()..].trim())
+            .collect()
+    }
+
+    /// One Raft RPC (`vote`) from an `HttpNetwork` holding `secret`, to a recorder. Returns the head.
+    async fn one_rpc_head(secret: &str) -> String {
+        let (url, heads) = recorder().await;
+        let mut net = HttpNetwork::new(secret.to_string());
+        let member = Member {
+            raft_url: url,
+            ldap_url: String::new(),
+            api_url: String::new(),
+        };
+        let client = net.new_client(2, &member).await;
+        match client
+            .call::<_, serde_json::Value>("vote", &serde_json::json!({}), T)
+            .await
+        {
+            Ok(_) => {}
+            Err(Fail::Down(e)) => panic!("the recorder is down: {e}"),
+            Err(Fail::Other(m)) => panic!("the RPC failed: {m}"),
+        }
+        let heads = heads.lock().unwrap();
+        assert_eq!(heads.len(), 1, "one RPC, one request");
+        heads[0].clone()
+    }
+
+    #[tokio::test]
+    async fn an_rpc_sends_the_bearer_only_when_there_is_a_secret() {
+        let none = tokio::time::timeout(T, one_rpc_head(""))
+            .await
+            .expect("timed out");
+        assert!(
+            authorization_values(&none).is_empty(),
+            "an empty secret sends no Authorization header: {none}"
+        );
+        let some = tokio::time::timeout(T, one_rpc_head("s"))
+            .await
+            .expect("timed out");
+        assert_eq!(authorization_values(&some), ["Bearer s"], "{some}");
+    }
+
+    /// Serves `app` on a local port and returns its base URL.
+    async fn serve(app: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        url
+    }
+
+    /// Sends `POST /x` with each Authorization header in `headers` (`None`: no header) and returns the
+    /// status codes, in order.
+    async fn statuses(base: &str, headers: &[Option<&str>]) -> Vec<u16> {
+        let http = reqwest::Client::new();
+        let mut out = Vec::new();
+        for h in headers {
+            let mut r = http.post(format!("{base}/x")).body("{}");
+            if let Some(v) = h {
+                r = r.header(header::AUTHORIZATION, *v);
+            }
+            out.push(r.send().await.unwrap().status().as_u16());
+        }
+        out
+    }
+
+    /// Requests that must be refused when no secret is configured, whatever they carry.
+    const NO_BEARER: [Option<&str>; 4] = [None, Some("Bearer "), Some("Bearer"), Some("Bearer x")];
+
+    #[tokio::test]
+    async fn an_empty_secret_admits_no_bearer_in_secret_mode() {
+        use axum::{middleware::from_fn_with_state, routing::post};
+        tokio::time::timeout(T, async {
+            let ok = || async { "ok" };
+            // The positive control: with a secret, the right bearer is admitted.
+            let gate = |secret: &str, auth: Auth| {
+                let gate = Arc::new(Gate {
+                    secret: secret.to_string(),
+                    auth,
+                });
+                axum::Router::new()
+                    .route("/x", post(ok))
+                    .route_layer(from_fn_with_state(gate, require_auth))
+            };
+            let control = serve(gate("s", Auth::Secret)).await;
+            assert_eq!(statuses(&control, &[Some("Bearer s")]).await, [200u16]);
+            for auth in [Auth::Secret, Auth::Either] {
+                let base = serve(gate("", auth)).await;
+                assert_eq!(statuses(&base, &NO_BEARER).await, [401u16; 4], "{auth:?}");
+            }
+            let bearer = axum::Router::new()
+                .route("/x", post(ok))
+                .route_layer(from_fn_with_state(Arc::new(String::new()), require_bearer));
+            let base = serve(bearer).await;
+            assert_eq!(
+                statuses(&base, &NO_BEARER).await,
+                [401u16; 4],
+                "require_bearer"
+            );
+        })
+        .await
+        .expect("timed out");
     }
 }
 
