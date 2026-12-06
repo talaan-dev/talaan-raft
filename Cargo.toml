@@ -12,8 +12,12 @@ readme = "README.md"
 exclude = ["tests/fixtures/**", "testdata/**"]
 keywords = ["ldap", "directory", "talaan", "raft", "cluster"]
 
+[features]
+# Test-only hooks in `http` (install delay, install hold). Off by default.
+test-hooks = []
+
 [dependencies]
-talaan-core = "0.4.19"
+talaan-core = { version = "0.4.19", git = "https://github.com/talaan-dev/talaan-core", tag = "v0.4.19" }
 openraft = { version = "0.10.1", default-features = false, features = ["tokio-rt", "serde", "type-alias"] }
 redb = "5.0.0"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -29,7 +33,7 @@ tracing = "0.1.44"
 [dev-dependencies]
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
-talaan-store-redb = "0.4.3"
+talaan-store-redb = { git = "https://github.com/talaan-dev/talaan-store-redb", rev = "0de3731a934361d41d3dc342c6826b2a1d155f8a" }
 tempfile = "3.27.0"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 openraft = { version = "0.10.1", default-features = false, features = ["tokio-rt", "serde", "type-alias"] }

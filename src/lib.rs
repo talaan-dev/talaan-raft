@@ -26,7 +26,7 @@ use openraft::rt::WatchReceiver;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::Cursor;
+use std::io::{self, Cursor};
 use std::path::Path;
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
@@ -57,13 +57,15 @@ impl fmt::Display for Batch {
 }
 
 /// One Raft log entry's payload. `Events` is the 0.7.1 payload unchanged: a bare JSON array. `Revoke`
-/// is a JSON object, which a 0.7.1 member refuses to decode (so it fails loudly, never by skipping).
-/// Untagged: the array and object shapes do not overlap.
+/// and `Compact` are JSON objects, which a 0.7.1 member refuses to decode (so it fails loudly, never
+/// by skipping). Untagged: the array and the objects have different shapes, and the two objects
+/// have different keys.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Entry {
     Events(Batch),
     Revoke(Revoke),
+    Compact(Compact),
 }
 
 /// Remove member `revoke` from the cluster: its traffic is refused from the moment this commits.
@@ -72,14 +74,58 @@ pub struct Revoke {
     pub revoke: u64,
 }
 
+/// Cut the directory's history: every member removes what is older than `compact.before`, keeping
+/// each DN's newest event below it. The leader picks each cut (see [`Cluster::compact`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Compact {
+    pub compact: CutBody,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CutBody {
+    pub before: u64,
+}
+
+impl Compact {
+    pub fn before(before: u64) -> Self {
+        Self {
+            compact: CutBody { before },
+        }
+    }
+}
+
 impl fmt::Display for Entry {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
             Entry::Events(b) => write!(f, "{b}"),
             Entry::Revoke(r) => write!(f, "revoke member {}", r.revoke),
+            Entry::Compact(c) => write!(f, "compact history before {}", c.compact.before),
         }
     }
 }
+
+/// The directory's history compaction, as the Raft state machine drives it. The caller backs it
+/// with the same store the [`Directory`] uses (talaan-store-redb's `RedbStore` has both methods).
+pub trait Compactor: Send + Sync {
+    /// Remove history before `before`, as `RedbStore::compact` does: clamped to head + 1, a no-op
+    /// at or below the scan point, idempotent. Returns the events removed.
+    fn compact(&self, before: u64) -> io::Result<u64>;
+    /// The sequence the last compaction scanned to (0 if never compacted).
+    fn compacted_scanned(&self) -> io::Result<u64>;
+}
+
+/// The result of one compaction window ([`Cluster::compact`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactStep {
+    /// The scan point after this window was committed (or already was, when nothing was done).
+    pub scanned: u64,
+    /// Whether the scan point has reached the requested cut.
+    pub done: bool,
+}
+
+/// Maximum sequence span of one compaction window (a single `Compact` entry). Measured on WSL2 at
+/// 64 MiB (pooled p99 about 0.6 s per window). The n1 release gate is not run yet.
+pub const COMPACT_WINDOW: u64 = 1000;
 
 openraft::declare_raft_types!(
     pub TypeConfig:
@@ -104,6 +150,7 @@ struct Shared {
     // be a cycle that never frees the store.
     dir: OnceLock<Weak<Directory>>,
     access: Arc<Access>,
+    compactor: OnceLock<Arc<dyn Compactor>>,
 }
 
 /// One member of a cluster. Create it, give [`Cluster::consensus`] to the `Directory`, then
@@ -147,6 +194,7 @@ impl Cluster {
                 snapshot_every: OnceLock::new(),
                 dir: OnceLock::new(),
                 access: Arc::new(Access::new(id)),
+                compactor: OnceLock::new(),
             }),
         }
     }
@@ -162,6 +210,16 @@ impl Cluster {
     /// The member's shared access state: the revoked set and the release cache.
     pub fn access(&self) -> Arc<Access> {
         self.shared.access.clone()
+    }
+
+    /// The store's compaction, which this member needs to apply a `Compact` entry and to cut
+    /// history itself. Call before `start`; a member without one refuses to cut or install a
+    /// format-3 snapshot, and it logs (does not apply) a `Compact` entry it receives.
+    pub fn with_compactor(self, compactor: Arc<dyn Compactor>) -> Self {
+        if self.shared.compactor.set(compactor).is_ok() {
+            self.shared.access.set_compacts();
+        }
+        self
     }
 
     /// Snapshot (and drop older Raft log entries) every `n` entries instead of every 10 000.
@@ -198,9 +256,11 @@ impl Cluster {
         let path = data_dir.join("raft.redb");
         let id = self.shared.id;
         let access = self.shared.access.clone();
-        let (log, sm) = tokio::task::spawn_blocking(move || store::open(&path, dir, id, access))
-            .await
-            .map_err(|e| e.to_string())??;
+        let compactor = self.shared.compactor.get().cloned();
+        let (log, sm) =
+            tokio::task::spawn_blocking(move || store::open(&path, dir, id, access, compactor))
+                .await
+                .map_err(|e| e.to_string())??;
         let config = openraft::Config {
             cluster_name: "talaan".into(),
             heartbeat_interval: HEARTBEAT_MS,
@@ -282,6 +342,83 @@ impl Cluster {
     pub fn leader(&self) -> Option<Member> {
         leader(self.shared.raft.get()?).map(|(_, m)| m)
     }
+
+    /// One compaction window toward `before` (design 7): the cut is `min(before, head + 1,
+    /// scanned + COMPACT_WINDOW)`, picked here and written into the entry, so members do not
+    /// compute it. Run on the leader. Refused (not an error in the cluster) while a membership
+    /// change is uncommitted, or while the version gate does not pass. Call again until `done`.
+    pub async fn compact(&self, before: u64) -> Result<CompactStep, MemberError> {
+        let raft = self
+            .raft()
+            .ok_or_else(|| MemberError::Refused("cluster not started".into()))?;
+        let (Some(compactor), Some(dir)) = (self.shared.compactor.get(), self.directory()) else {
+            return Err(MemberError::Refused(
+                "this member has no compactor (Cluster::with_compactor)".into(),
+            ));
+        };
+        let _one = MEMBERSHIP.lock().await;
+        ensure_leader(raft)?;
+        // ReadIndex, never a relaxed read: the scan point below must include every committed window.
+        raft.ensure_linearizable(openraft::raft::ReadPolicy::ReadIndex)
+            .await
+            .map_err(|e| MemberError::Refused(format!("no linearizable read: {e}")))?;
+        let (effective, committed) = {
+            let m = raft.metrics();
+            let m = m.borrow_watched();
+            (
+                m.membership_config.clone(),
+                m.committed_membership_config.clone(),
+            )
+        };
+        if effective != committed {
+            return Err(MemberError::Refused(
+                "a membership change is not committed yet; the compaction window waits for it"
+                    .into(),
+            ));
+        }
+        let scanned = compactor
+            .compacted_scanned()
+            .map_err(|e| MemberError::Refused(e.to_string()))?;
+        let head = dir
+            .store()
+            .head()
+            .map_err(|e| MemberError::Refused(e.to_string()))?;
+        let cut = before.min(head + 1);
+        if scanned >= cut {
+            return Ok(CompactStep {
+                scanned,
+                done: true,
+            });
+        }
+        if !self
+            .shared
+            .access
+            .compaction_ok(committed.membership().nodes().map(|(n, _)| *n))
+        {
+            return Err(MemberError::Refused(
+                "the version gate does not pass: a member's release is unknown or older than compaction needs, or a member has no compactor"
+                    .into(),
+            ));
+        }
+        let window = cut.min(scanned + COMPACT_WINDOW);
+        let write = raft.client_write(Entry::Compact(Compact::before(window)));
+        match tokio::time::timeout(self.shared.write_timeout, write).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => return Err(member_err(e)),
+            Err(_) => {
+                return Err(MemberError::Refused(
+                    "no majority confirmed the compaction window in time; retry with the same cut"
+                        .into(),
+                ));
+            }
+        }
+        // The new window is in the log; a snapshot of it makes the next serve return it (design 9).
+        let _ = raft.trigger().snapshot().await;
+        Ok(CompactStep {
+            scanned: window,
+            done: window >= cut,
+        })
+    }
 }
 
 /// What `GET /raft/status` reports.
@@ -362,7 +499,18 @@ pub async fn poll_releases(raft: &TalaanRaft, access: &Access, client: &reqwest:
         .filter(|(id, _)| **id != st.id && !access.is_revoked(**id))
     {
         access.observe_release(*id, fetch_release(client, &m.raft_url).await);
+        access.observe_compacts(*id, fetch_compacts(client, &m.raft_url).await);
     }
+}
+
+/// Whether a member reports a compactor on `GET /raft/compaction`. Unreachable or unknown counts as
+/// no: the cut waits for it.
+pub(crate) async fn fetch_compacts(client: &reqwest::Client, raft_url: &str) -> bool {
+    let url = format!("{}/raft/compaction", raft_url.trim_end_matches('/'));
+    let Ok(resp) = client.get(url).send().await else {
+        return false;
+    };
+    resp.json::<bool>().await.unwrap_or(false)
 }
 
 /// The `release` a member reports on `GET /raft/release`, or `None` when it reports none or cannot be
@@ -495,6 +643,13 @@ pub async fn add_member(
     if !access.release_ok([id]) {
         return Err(MemberError::Refused(format!(
             "member {id} reports no release, or one older than certificates allow; upgrade it first"
+        )));
+    }
+    // A joiner that cannot keep the cut history (no compactor) would diverge from the cluster.
+    if access.has_cut() && !access.compaction_ok([id]) {
+        return Err(MemberError::Refused(format!(
+            "member {id} has no compactor (or reports none), and this cluster's history is cut; \
+             start it with Cluster::with_compactor first"
         )));
     }
     if now.members.get(&id).is_some_and(|m| *m != member) {

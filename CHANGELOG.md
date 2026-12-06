@@ -7,6 +7,30 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Added
+- **Cluster compaction in windows (0.8.0).** `Cluster::compact(before)` runs on the leader and cuts the
+  directory's history one window at a time: each window is one log entry, `{"compact":{"before":N}}`
+  (`Entry::Compact`), and no window moves the scan point more than `COMPACT_WINDOW` (1000) sequence numbers. The
+  leader picks the cut and writes it into the entry, so every member applies the same one. Each call returns
+  `CompactStep { scanned, done }`; call again until `done`. It is refused while a membership change is not
+  committed, and while the version gate does not pass. Every member that takes part needs a compactor:
+  `Cluster::with_compactor(Arc<dyn Compactor>)`, backed by the store the `Directory` uses. A cut also waits
+  until every member reports a compactor (`GET /raft/compaction`). A member without one halts when it applies
+  a Compact entry rather than keeping history the cluster cut. The capability and release are polled, so a
+  reading can be up to 30 s old (`RELEASE_MAX_AGE`); a member that loses its compactor in that window halts
+  loudly at its next Compact. Once a cut exists, `add_member` refuses a joiner without a compactor.
+- A compaction entry and its `Applied` record are written as one step under a lock, and a snapshot build reads
+  them under the same lock (after a few unlocked tries), so a snapshot never pairs a cut past its head. If the
+  scan point keeps moving, the build pins it instead of holding the lock for its pages: a Compact apply waits
+  for that build, and an install waits too. Apply is serial, so Events entries queued behind that Compact wait
+  as well; the stall is bounded by one build's pages.
+- **Snapshot format 3** carries the cut (`compacted_before`), the revoked set and the kept events under
+  `kept`. It has no `events` key, so a 0.7.1 member refuses it instead of installing it without its cut. A
+  writer uses the lowest format the state needs: format 3 once history was compacted, else 2, else 1.
+- A format 3 snapshot is built only through the version gate (as format 2 is), and a member installs it by
+  importing its rows and then compacting to the cut in steps of at most `COMPACT_WINDOW`. A member whose
+  history was compacted refuses a format 1 or 2 snapshot.
+- Snapshot bytes are stored with their record. Serving returns the stored bytes and never rebuilds them. A
+  record from an earlier version gets its bytes when the member opens.
 - **Removing a member is committed to the log.** A new
   log entry, `Entry::Revoke`, names a member id. Once it commits, every member refuses that id's Raft traffic
   (inbound on both HTTP routers and outbound sends), and `add_member` refuses to reuse the id. The entry is
@@ -58,6 +82,9 @@ All notable changes to this project are documented here. The format follows
 - `POST /raft/append` and `POST /raft/snapshot` share a per-member gate: an append over HTTP waits while a snapshot
   is checked and installed. A snapshot with a lower vote is passed to openraft, which answers with the higher vote;
   an uncommitted vote is refused (422).
+- While a member installs a snapshot, appends to it wait (the gate covers the check and the install). A large install
+  can make the leader's appends to that member time out; the leader retries them. A 2-member cluster can't commit
+  during a snapshot install, so run 3 or more members.
 - An empty cluster secret sends no `Authorization` header (`HttpNetwork`, `HttpForwarder`), for members that
   authenticate by certificate only. The routers still refuse a missing or empty bearer in `Secret` mode.
 

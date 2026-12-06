@@ -38,6 +38,16 @@ pub struct Access {
     revoked: RwLock<BTreeSet<u64>>,
     /// Polled `release` of each other member, with when it was read.
     seen: Mutex<BTreeMap<u64, (Instant, Option<String>)>>,
+    /// Whether this member runs a compactor (`Cluster::with_compactor`). A member without one must
+    /// never take a Compact entry, so a compaction waits until every member reports one.
+    compacts: AtomicBool,
+    /// Whether this member's history was ever cut (a Compact applied, or a snapshot with a cut
+    /// installed). Once it was, a joiner without a compactor would keep history the cluster removed.
+    cut: AtomicBool,
+    /// Polled compaction capability of each other member, with when it was read.
+    seen_compacts: Mutex<BTreeMap<u64, (Instant, bool)>>,
+    /// The member's compactor, when it has one: `scanned` reads the store's scan point through it.
+    scan: OnceLock<Arc<dyn crate::Compactor>>,
     /// Set in certificate mode: member raft URLs must be https.
     https_only: AtomicBool,
 }
@@ -54,8 +64,53 @@ impl Access {
             release: OnceLock::new(),
             revoked: RwLock::new(BTreeSet::new()),
             seen: Mutex::new(BTreeMap::new()),
+            compacts: AtomicBool::new(false),
+            cut: AtomicBool::new(false),
+            seen_compacts: Mutex::new(BTreeMap::new()),
             https_only: AtomicBool::new(false),
+            scan: OnceLock::new(),
         }
+    }
+
+    /// Give this access the store's scan point (set once, when the member opens its store).
+    pub(crate) fn set_scan(&self, k: Arc<dyn crate::Compactor>) {
+        let _ = self.scan.set(k);
+    }
+
+    /// The store's scan point: 0 when the member has never cut its history.
+    pub(crate) fn scanned(&self) -> u64 {
+        self.scan
+            .get()
+            .and_then(|k| k.compacted_scanned().ok())
+            .unwrap_or(0)
+    }
+
+    /// Record that this member runs a compactor.
+    pub(crate) fn set_compacts(&self) {
+        self.compacts.store(true, Ordering::SeqCst);
+    }
+
+    /// Record that this member's history was cut.
+    pub(crate) fn set_cut(&self) {
+        self.cut.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether this member's history was ever cut (see the field).
+    pub fn has_cut(&self) -> bool {
+        self.cut.load(Ordering::SeqCst)
+    }
+
+    /// Whether this member runs a compactor.
+    pub fn compacts(&self) -> bool {
+        self.compacts.load(Ordering::SeqCst)
+    }
+
+    /// Record whether `id` reported a compactor (`false` when it could not be asked).
+    pub fn observe_compacts(&self, id: u64, compacts: bool) {
+        self.seen_compacts
+            .lock()
+            .unwrap()
+            .insert(id, (Instant::now(), compacts));
     }
 
     /// Whether member raft URLs must be `https://` (certificate mode). Membership changes refuse others.
@@ -106,6 +161,24 @@ impl Access {
             .lock()
             .unwrap()
             .insert(id, (Instant::now(), release));
+    }
+
+    /// Whether a compaction may be proposed: every member in `ids` runs the minimum release and has a
+    /// compactor. A member without one would keep history the others cut, so it blocks the cut.
+    pub(crate) fn compaction_ok(&self, ids: impl IntoIterator<Item = u64>) -> bool {
+        let ids: Vec<u64> = ids.into_iter().collect();
+        if !self.release_ok(ids.iter().copied()) {
+            return false;
+        }
+        let now = Instant::now();
+        let seen = self.seen_compacts.lock().unwrap();
+        ids.into_iter().all(|id| {
+            if id == self.id {
+                return self.compacts.load(Ordering::SeqCst);
+            }
+            seen.get(&id)
+                .is_some_and(|(at, c)| *c && now.duration_since(*at) <= RELEASE_MAX_AGE)
+        })
     }
 
     /// Whether every member in `ids` is known to run the minimum release or later. A member's

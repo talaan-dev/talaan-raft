@@ -158,9 +158,10 @@ pub fn router_with_auth(
     Router::new()
         .merge(protocol)
         .merge(membership)
-        // Unauthenticated on purpose: the release is the only thing it exposes, and it is read before a
-        // joiner is a member, so no credential can be sent to it.
+        // Unauthenticated on purpose: each exposes one fact (the release; whether this member runs a
+        // compactor), read before a joiner is a member, so no credential can be sent to it.
         .route("/raft/release", axum::routing::get(release_route))
+        .route("/raft/compaction", axum::routing::get(compaction))
         .route_layer(axum::middleware::from_fn_with_state(
             access.clone(),
             crate::access::refuse_revoked,
@@ -308,6 +309,11 @@ async fn release_route(State(s): State<Arc<Srv>>) -> Json<Option<String>> {
     Json(s.access.own_release().map(str::to_string))
 }
 
+/// Whether this member runs a compactor (see `Cluster::with_compactor`).
+async fn compaction(State(s): State<Arc<Srv>>) -> Json<bool> {
+    Json(s.access.compacts())
+}
+
 async fn add_member(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
     let b: AddMember = match parse(&body) {
         Ok(b) => b,
@@ -320,6 +326,8 @@ async fn add_member(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
     }
     let release = crate::fetch_release(&s.client, &b.member.raft_url).await;
     s.access.observe_release(b.id, release);
+    let compacts = crate::fetch_compacts(&s.client, &b.member.raft_url).await;
+    s.access.observe_compacts(b.id, compacts);
     membership(crate::add_member(&s.raft, &s.access, b.id, b.member, b.voter).await)
 }
 
@@ -373,6 +381,17 @@ fn inconsistent_snapshot(
         .then(|| format!("snapshot last log id {last} is beyond the leadership of vote {vote}"))
 }
 
+/// Test hook: milliseconds each snapshot install waits inside the append gate. Zero in production.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub static INSTALL_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Test hook: microseconds the last snapshot install held the append gate.
+#[cfg(feature = "test-hooks")]
+#[doc(hidden)]
+pub static LAST_SNAPSHOT_HOLD_MICROS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// Test-only pause point in `snapshot`: after its check and before the install, it signals
 /// `reached` and waits for `release`. Set by a unit test, and only ever set by that test.
 #[cfg(test)]
@@ -385,6 +404,8 @@ async fn snapshot(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
     // the Bytes extractor, up to the body limit) but not a parsed copy. Waiters are not bounded; the
     // route layer has already admitted each request, so only authenticated members can queue.
     let _gate = s.log_gate.lock().await;
+    #[cfg(feature = "test-hooks")]
+    let held = std::time::Instant::now();
     let b: SnapshotBody = match parse(&body) {
         Ok(b) => b,
         Err(r) => return r,
@@ -412,6 +433,23 @@ async fn snapshot(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
             tracing::warn!("refusing snapshot: {why}");
             return (StatusCode::UNPROCESSABLE_ENTITY, why).into_response();
         }
+        // A compacted member cannot take a format 1 or 2 snapshot: install would refuse it as a fatal
+        // error. Refuse here (422) and keep the member running. Install keeps the same check, since
+        // the cut can land after this read. `Access::scanned` reads 0 when no store scan point is set,
+        // so this precheck can be weaker than install's check; install is the backstop.
+        if s.access.scanned() > 0 {
+            let refused = match crate::store::body_format(b.data.as_bytes()) {
+                Ok(f) if f >= 3 => None,
+                Ok(f) => Some(format!(
+                    "format {f} snapshot refused: this member's history is cut, so it needs format 3"
+                )),
+                Err(e) => Some(format!("snapshot body does not decode: {e}")),
+            };
+            if let Some(why) = refused {
+                tracing::warn!("refusing snapshot: {why}");
+                return (StatusCode::UNPROCESSABLE_ENTITY, why).into_response();
+            }
+        }
     }
     let snap = SnapshotOf::<TypeConfig, Cursor<Vec<u8>>> {
         meta: b.meta,
@@ -425,7 +463,20 @@ async fn snapshot(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
             release.notified().await;
         }
     }
-    reply(s.raft.install_full_snapshot(b.vote, snap).await)
+    #[cfg(feature = "test-hooks")]
+    {
+        let delay = INSTALL_DELAY_MS.load(std::sync::atomic::Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
+    }
+    let r = s.raft.install_full_snapshot(b.vote, snap).await;
+    #[cfg(feature = "test-hooks")]
+    LAST_SNAPSHOT_HOLD_MICROS.store(
+        held.elapsed().as_micros() as u64,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    reply(r)
 }
 
 /// Sends Raft messages to the other members' `/raft/*` routes.
