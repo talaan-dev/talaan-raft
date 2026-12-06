@@ -375,11 +375,12 @@ fn inconsistent_snapshot(
 /// Test-only pause point in `snapshot`: after its check and before the install, it signals
 /// `reached` and waits for `release`. Set by a unit test, and only ever set by that test.
 /// Test hook: holds each snapshot install this long, inside the append gate. Zero in production.
+#[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub static INSTALL_DELAY_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Microseconds the last snapshot install held the append gate (appends wait for it). Read by tests and
-/// for observability.
+/// Microseconds the last snapshot install held the append gate (appends wait for it). Read by tests.
+#[cfg(feature = "test-hooks")]
 #[doc(hidden)]
 pub static LAST_SNAPSHOT_HOLD_MICROS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
@@ -394,6 +395,7 @@ async fn snapshot(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
     // the Bytes extractor, up to the body limit) but not a parsed copy. Waiters are not bounded; the
     // route layer has already admitted each request, so only authenticated members can queue.
     let _gate = s.log_gate.lock().await;
+    #[cfg(feature = "test-hooks")]
     let held = std::time::Instant::now();
     let b: SnapshotBody = match parse(&body) {
         Ok(b) => b,
@@ -451,11 +453,15 @@ async fn snapshot(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
             release.notified().await;
         }
     }
-    let delay = INSTALL_DELAY_MS.load(std::sync::atomic::Ordering::SeqCst);
-    if delay > 0 {
-        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+    #[cfg(feature = "test-hooks")]
+    {
+        let delay = INSTALL_DELAY_MS.load(std::sync::atomic::Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
     }
     let r = s.raft.install_full_snapshot(b.vote, snap).await;
+    #[cfg(feature = "test-hooks")]
     LAST_SNAPSHOT_HOLD_MICROS.store(
         held.elapsed().as_micros() as u64,
         std::sync::atomic::Ordering::SeqCst,

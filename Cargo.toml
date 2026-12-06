@@ -12,6 +12,10 @@ readme = "README.md"
 exclude = ["tests/fixtures/**", "testdata/**"]
 keywords = ["ldap", "directory", "talaan", "raft", "cluster"]
 
+[features]
+# Test-only hooks in `http` (install delay, install hold). Off by default.
+test-hooks = []
+
 [dependencies]
 talaan-core = { version = "0.4.19", git = "https://github.com/talaan-dev/talaan-core", tag = "v0.4.19" }
 openraft = { version = "0.10.1", default-features = false, features = ["tokio-rt", "serde", "type-alias"] }

@@ -81,13 +81,13 @@ All notable changes to this project are documented here. The format follows
 - `POST /raft/append` and `POST /raft/snapshot` share a per-member gate: an append over HTTP waits while a snapshot
   is checked and installed. A snapshot with a lower vote is passed to openraft, which answers with the higher vote;
   an uncommitted vote is refused (422).
+- While a member installs a snapshot, appends to it wait (the gate covers the check and the install). A large install
+  can make the leader's appends to that member time out; the leader retries them. A 2-member cluster can't commit
+  during a snapshot install, so run 3 or more members.
 
  - 2026-12-05
 
 ### Changed
-- Appends to a follower wait while it installs a snapshot. A large install can make the leader's appends to that
-  one follower time out, and the leader retries them. A 2-member cluster cannot commit during a snapshot install,
-  so run 3 or more members. Snapshot installs also hold the gate for their full duration, which is the cause.
 - **An append that carries entries may wait up to 400 ms for a follower's answer** (it waited 100 ms, openraft's
   heartbeat-derived timeout). Heartbeats keep 100 ms, so a dead member is noticed as fast as before, and 400 ms stays
   below the 500 ms election minimum (checked at compile time). A follower that's briefly busy, e.g. writing to disk

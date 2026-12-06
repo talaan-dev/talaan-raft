@@ -374,6 +374,7 @@ async fn add_member_admits_a_joiner_without_a_compactor_when_nothing_is_cut() {
     .await;
 }
 
+#[cfg(feature = "test-hooks")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_far_behind_member_installs_over_the_gated_route_and_appends_wait_briefly() {
     within(
@@ -469,6 +470,7 @@ async fn a_compacted_member_refuses_a_format_one_snapshot_with_422_and_keeps_run
     .await;
 }
 
+#[cfg(feature = "test-hooks")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_three_member_leader_keeps_its_term_while_a_member_installs() {
     within(
