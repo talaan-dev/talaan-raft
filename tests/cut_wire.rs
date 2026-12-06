@@ -77,13 +77,19 @@ struct Node {
 }
 
 async fn node(id: u64, data: &Path, with_cut: bool) -> Node {
+    node_every(id, data, with_cut, 50).await
+}
+
+/// A node that snapshots every `every` entries. The log keeps `every / 10` of them: below 10, it
+/// keeps none, so a snapshot purges the whole log.
+async fn node_every(id: u64, data: &Path, with_cut: bool, every: u64) -> Node {
     std::fs::create_dir_all(data).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let store = Arc::new(RedbStore::open(&data.join("talaan.redb")).unwrap());
     // Snapshots every 50 entries, and the log keeps only 5 of them: a late member needs a snapshot.
     let mut cl = Cluster::new(id)
-        .with_snapshot_every(50)
+        .with_snapshot_every(every)
         .with_release("0.8.0", "0.8.0");
     if with_cut {
         cl = cl.with_compactor(Arc::new(Cut(store.clone())));
@@ -525,8 +531,17 @@ async fn a_three_member_leader_keeps_its_term_while_a_member_installs() {
             let took = t0.elapsed();
             talaan_raft::http::INSTALL_DELAY_MS.store(0, std::sync::atomic::Ordering::SeqCst);
             wait_count(&c, 300).await;
+            // A late election timer (500 to 1000 ms) can fire after the sample: check again after the
+            // install and about 1 s more. The member's term must not be past the leader's.
+            tokio::time::sleep(Duration::from_secs(1)).await;
             let after = a.raft.metrics().borrow_watched().clone();
             let c_after = c.raft.metrics().borrow_watched().clone();
+            assert!(
+                c_after.current_term <= after.current_term,
+                "the installed member's term passed the leader's after the install: {} > {}",
+                c_after.current_term,
+                after.current_term
+            );
             eprintln!(
                 "INSTALL with a 1 s hold: join took {took:?}; leader {:?} term {}; member 3 term {} -> held {} -> after {}, vote {:?} -> {:?} -> {:?}",
                 after.current_leader,
@@ -556,6 +571,103 @@ async fn a_three_member_leader_keeps_its_term_while_a_member_installs() {
                 c_held.current_term,
                 after.current_term
             );
+        },
+    )
+    .await;
+}
+
+/// Liveness after a leader change: the new leader's stored snapshot was built before the cut, and
+/// the other members have applied the cut. Their replies must not be a snapshot refusal (422), and
+/// a new write must commit on every member within a bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_leader_with_a_pre_cut_snapshot_does_not_stall_the_cut_members() {
+    within(
+        "a_new_leader_with_a_pre_cut_snapshot_does_not_stall_the_cut_members",
+        async {
+            let (t1, t2, t3) = (
+                tempfile::tempdir().unwrap(),
+                tempfile::tempdir().unwrap(),
+                tempfile::tempdir().unwrap(),
+            );
+            // Snapshot every 5 entries and keep none: a snapshot purges the log up to its index.
+            let a = node_every(1, &t1.path().join("a"), true, 5).await;
+            a.raft
+                .initialize(BTreeMap::from([(1, member(&a, 1))]))
+                .await
+                .unwrap();
+            lead(&a).await;
+            fill(&a, 0, 30).await;
+            let b = node_every(2, &t2.path().join("b"), true, 5).await;
+            let c = node_every(3, &t3.path().join("c"), true, 5).await;
+            let access = a.cl.access();
+            for id in [2, 3] {
+                access.observe_release(id, Some("0.8.0".into()));
+                access.observe_compacts(id, true);
+            }
+            talaan_raft::add_member(&a.raft, &access, 2, member(&b, 2), true)
+                .await
+                .expect("member 2 joins");
+            talaan_raft::add_member(&a.raft, &access, 3, member(&c, 3), true)
+                .await
+                .expect("member 3 joins");
+            wait_count(&b, 30).await;
+            wait_count(&c, 30).await;
+
+            // The cut lands on the leader; every member applies the Compact.
+            cut_all(&a).await;
+            let t = Instant::now();
+            while !(b.store.compacted_scanned().unwrap() > 0
+                && c.store.compacted_scanned().unwrap() > 0)
+            {
+                assert!(t.elapsed() < Duration::from_secs(20), "the cut did not reach every member");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+
+            // Precondition: member 2's stored snapshot predates the cut (no format 3 key).
+            let snap = b.raft.get_snapshot().await.unwrap().expect("member 2 has a stored snapshot");
+            let body: serde_json::Value = serde_json::from_slice(&snap.snapshot.into_inner()).unwrap();
+            assert_ne!(
+                body.get("format").and_then(|f| f.as_u64()),
+                Some(3),
+                "member 2's stored snapshot must predate the cut for this test to mean anything"
+            );
+
+            // Leader change to member 2.
+            // An election can lose to the old leader's lease, so start one again each second.
+            let t = Instant::now();
+            let mut last_try = None;
+            while talaan_raft::status(&b.raft).leader != Some(2) {
+                if last_try.is_none_or(|at: Instant| at.elapsed() >= Duration::from_secs(1)) {
+                    b.raft.trigger().elect(false).await.expect("member 2 starts an election");
+                    last_try = Some(Instant::now());
+                }
+                if t.elapsed() >= Duration::from_secs(10) {
+                    for (name, n) in [("a", &a), ("b", &b), ("c", &c)] {
+                        let m = n.raft.metrics().borrow_watched().clone();
+                        eprintln!(
+                            "ELECT {name}: state={:?} leader={:?} term={} vote={:?} last_applied={:?} purged={:?}",
+                            m.state, m.current_leader, m.current_term, m.vote, m.last_applied, m.purged
+                        );
+                    }
+                    panic!("member 2 never led");
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+
+            // A new write on the new leader must reach every member within 20 s.
+            fill(&b, 30, 1).await;
+            let t = Instant::now();
+            for n in [&a, &c] {
+                while count(&n.dir) < 31 {
+                    assert!(
+                        t.elapsed() < Duration::from_secs(20),
+                        "member {} stalled at {} of 31 users after the leader change",
+                        n.id,
+                        count(&n.dir)
+                    );
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
         },
     )
     .await;
