@@ -195,7 +195,8 @@ pub fn router_with_body_limit(
     router_with_auth(dir, secret, limit, access, crate::http::Auth::Secret)
 }
 
-/// [`router_with_body_limit`] with the admission mode of `http::router_with_auth`.
+/// [`router_with_body_limit`] with the admission mode of `http::router_with_auth`. In `Either` or
+/// `Certificate` mode this also turns on https-only raft URLs for membership changes (see there).
 pub fn router_with_auth(
     dir: Arc<Directory>,
     secret: String,
@@ -203,6 +204,11 @@ pub fn router_with_auth(
     access: Arc<Access>,
     auth: crate::http::Auth,
 ) -> Router {
+    // As `http::router_with_auth`: a certificate-mode member needs https raft URLs for membership changes.
+    // Set here, at construction; an in-process `add_member` made before any such router is not covered.
+    if auth != crate::http::Auth::Secret {
+        access.require_https();
+    }
     let gate = Arc::new(crate::http::Gate { secret, auth });
     Router::new()
         .route("/raft/forward", post(handle))

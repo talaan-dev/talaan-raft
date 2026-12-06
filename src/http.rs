@@ -112,7 +112,9 @@ pub fn router_with_body_limit(
 /// membership. `release` comes from `crate::release_client` or `crate::release_client_with_identity`:
 /// it must trust the joiner's CA and present this member's certificate, because a TLS listener asks
 /// for one. `refuse_revoked` runs first on every route, so an expired or revoked identity never
-/// reaches `auth`.
+/// reaches `auth`. In `Either` or `Certificate` mode this router also sets https-only raft URLs for
+/// membership changes (`Access::https_only`), at construction: an in-process `add_member` or
+/// `set_addresses` made before any such router exists is not covered.
 pub fn router_with_auth(
     raft: TalaanRaft,
     secret: String,
@@ -382,7 +384,10 @@ pub fn client_builder_with_identity(
         b = b.tls_certs_only(certs);
     }
     if let Some(identity) = identity {
-        b = b.identity(identity);
+        // A redirect would send this member's certificate to another host: refuse every redirect.
+        b = b
+            .identity(identity)
+            .redirect(reqwest::redirect::Policy::none());
     }
     Ok(b)
 }

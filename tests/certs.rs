@@ -791,16 +791,20 @@ async fn each_mode_admits_exactly_its_credentials() {
 
             // Membership routes: the secret only, whatever the mode. A member certificate never adds or
             // removes a member.
-            let members = with_bearer(http.post(format!("http://{addr}/raft/members")).body("{}"))
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(
-                members.status() != 401,
-                bearer,
-                "{case}: members gave {}",
-                members.status()
-            );
+            let member_requests = [
+                with_bearer(http.post(format!("http://{addr}/raft/members")).body("{}")),
+                with_bearer(http.put(format!("http://{addr}/raft/members/7")).body("{}")),
+                with_bearer(http.delete(format!("http://{addr}/raft/members/7"))),
+            ];
+            for r in member_requests {
+                let members = r.send().await.unwrap();
+                assert_eq!(
+                    members.status() != 401,
+                    bearer,
+                    "{case}: members gave {}",
+                    members.status()
+                );
+            }
         }
     }
 }
@@ -1007,4 +1011,253 @@ fn status_fields_are_serde_defaulted_both_ways() {
         Some(vec!["sha256/AAA=".to_string()])
     );
     assert_eq!(st.cert_issuer_spki.as_deref(), Some("sha256/BBB="));
+}
+
+/// The protocol routes, forward and the membership routes, each as (method, path, has a "{}" body).
+fn every_raft_route() -> Vec<(reqwest::Method, &'static str, bool)> {
+    vec![
+        (reqwest::Method::GET, "/raft/status", false),
+        (reqwest::Method::POST, "/raft/append", true),
+        (reqwest::Method::POST, "/raft/vote", true),
+        (reqwest::Method::POST, "/raft/prevote", true),
+        (reqwest::Method::POST, "/raft/snapshot", true),
+        (reqwest::Method::POST, "/raft/forward", true),
+        (reqwest::Method::POST, "/raft/members", true),
+        (reqwest::Method::PUT, "/raft/members/7", true),
+        (reqwest::Method::DELETE, "/raft/members/7", false),
+    ]
+}
+
+/// Both raft routers for `auth`, over one member's state.
+fn raft_app(
+    raft: &TalaanRaft,
+    dir: &Arc<Directory>,
+    access: &Arc<Access>,
+    auth: Auth,
+) -> axum::Router {
+    talaan_raft::http::router_with_auth(
+        raft.clone(),
+        SECRET.into(),
+        talaan_raft::http::DEFAULT_BODY_LIMIT,
+        access.clone(),
+        auth,
+        talaan_raft::release_client(None).unwrap(),
+    )
+    .merge(talaan_raft::forward::router_with_auth(
+        dir.clone(),
+        SECRET.into(),
+        talaan_raft::forward::FORWARD_BODY_LIMIT,
+        access.clone(),
+        auth,
+    ))
+}
+
+/// An expired identity is refused with 401, and a revoked one with 403, on every route and in every
+/// mode, with or without a valid bearer. Both checks run before the mode is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn expired_and_revoked_identities_are_refused_on_every_route_and_mode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, raft, access) = single_member(tmp.path()).await;
+    let http = reqwest::Client::new();
+    let expired = PeerIdentity {
+        id: 7,
+        not_after: 1,
+    };
+    let valid = PeerIdentity {
+        id: 7,
+        not_after: 4_000_000_000,
+    };
+    for (phase, peer, want) in [("expired", expired, 401), ("revoked", valid, 403)] {
+        if phase == "revoked" {
+            talaan_raft::revoke_member(&raft, &access, 7).await.unwrap();
+        }
+        for auth in [Auth::Secret, Auth::Either, Auth::Certificate] {
+            let addr = serve_plain(raft_app(&raft, &dir, &access, auth), Some(peer)).await;
+            for (method, path, body) in every_raft_route() {
+                for bearer in [false, true] {
+                    let mut r = http.request(method.clone(), format!("http://{addr}{path}"));
+                    if body {
+                        r = r.body("{}");
+                    }
+                    if bearer {
+                        r = r.bearer_auth(SECRET);
+                    }
+                    let got = r.send().await.unwrap().status();
+                    assert_eq!(
+                        got, want,
+                        "{phase} identity, {auth:?}, {method} {path}, bearer={bearer}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A forward-only certificate-mode router turns https-only raft URLs on for this member, so membership
+/// changes refuse `http://` and `local://` from then on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forward_only_certificate_router_requires_https() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, raft, access) = single_member(tmp.path()).await;
+    let _forward = talaan_raft::forward::router_with_auth(
+        dir,
+        String::new(),
+        talaan_raft::forward::FORWARD_BODY_LIMIT,
+        access.clone(),
+        Auth::Certificate,
+    );
+    assert!(access.https_only());
+    for bad in ["http://127.0.0.1:1", "local://1"] {
+        let m = Member {
+            raft_url: bad.into(),
+            ..member_entry(1)
+        };
+        let e = talaan_raft::set_addresses(&raft, &access, 1, m).await;
+        assert!(
+            matches!(e, Err(MemberError::Refused(ref s)) if s.contains("not a valid URL")),
+            "{bad}: {e:?}"
+        );
+    }
+}
+
+/// Over HTTP in certificate mode, POST and PUT on the membership routes refuse `http://` and `local://`
+/// raft URLs (422) before any change. The bearer is what admits the request to that check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn certificate_mode_refuses_plain_raft_urls_over_http() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, raft, access) = single_member(tmp.path()).await;
+    let app = raft_app(&raft, &dir, &access, Auth::Certificate);
+    let (addr, _) = serve_tls(app, false).await;
+    let client = member_client();
+    let base = format!("https://localhost:{}/raft/members", addr.port());
+    for bad in ["http://127.0.0.1:1", "local://9"] {
+        let m = Member {
+            raft_url: bad.into(),
+            ..member_entry(9)
+        };
+        let posted = client
+            .post(&base)
+            .bearer_auth(SECRET)
+            .json(&AddMember {
+                id: 9,
+                member: m.clone(),
+                voter: false,
+            })
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(posted.status(), 422, "POST {bad}");
+        assert!(posted.text().await.unwrap().contains("not a valid URL"));
+        let put = client
+            .put(format!("{base}/1"))
+            .bearer_auth(SECRET)
+            .json(&m)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(put.status(), 422, "PUT {bad}");
+        assert!(put.text().await.unwrap().contains("not a valid URL"));
+    }
+    assert_eq!(
+        talaan_raft::status(&raft).members.len(),
+        1,
+        "nothing was added"
+    );
+}
+
+/// A client built for an identity does not follow a redirect: a 307 to a second listener is returned as
+/// it is, and the second listener gets no request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_identity_client_does_not_follow_redirects() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    let second = axum::Router::new().route(
+        "/raft/status",
+        axum::routing::get(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async {}
+        }),
+    );
+    let second_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second_addr = second_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(second_listener, second).await.unwrap() });
+    let target = format!("http://{second_addr}/raft/status");
+    let first = axum::Router::new().route(
+        "/raft/status",
+        axum::routing::get(move || {
+            let target = target.clone();
+            async move { axum::response::Redirect::temporary(&target) }
+        }),
+    );
+    let first_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let first_addr = first_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(first_listener, first).await.unwrap() });
+
+    let client = talaan_raft::http::client_builder_with_identity(None, Some(member_identity()))
+        .unwrap()
+        .build()
+        .unwrap();
+    let r = client
+        .get(format!("http://{first_addr}/raft/status"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 307);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "the second listener got a request"
+    );
+}
+
+/// The release answer is streamed in many small chunks (no Content-Length), over the 4 KiB cap in total.
+/// It is refused as "no release", at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chunked_release_answer_over_the_cap_is_not_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_dir, raft, access) = single_member(tmp.path()).await;
+    let mut chunks = vec![axum::body::Bytes::from_static(b"\"0.7.0\"")];
+    chunks.extend((0..100).map(|_| axum::body::Bytes::from(vec![b' '; 64])));
+    let joiner = axum::Router::new().route(
+        "/raft/release",
+        axum::routing::get(move || {
+            let chunks = chunks.clone();
+            async move {
+                axum::body::Body::from_stream(futures_util::stream::iter(
+                    chunks.into_iter().map(Ok::<_, std::io::Error>),
+                ))
+            }
+        }),
+    );
+    let (joiner_addr, _) = serve_tls(joiner, false).await;
+    let app = talaan_raft::http::router_with_auth(
+        raft.clone(),
+        SECRET.into(),
+        talaan_raft::http::DEFAULT_BODY_LIMIT,
+        access.clone(),
+        Auth::Either,
+        talaan_raft::release_client_with_identity(
+            Some(root_pem().as_slice()),
+            Some(member_identity()),
+        )
+        .unwrap(),
+    );
+    let (addr, _) = serve_tls(app, false).await;
+    let r = tokio::time::timeout(
+        Duration::from_secs(5),
+        member_client()
+            .post(format!("https://localhost:{}/raft/members", addr.port()))
+            .bearer_auth(SECRET)
+            .json(&AddMember {
+                id: 9,
+                member: https_member(joiner_addr.port()),
+                voter: false,
+            })
+            .send(),
+    )
+    .await
+    .expect("the refusal comes at once")
+    .unwrap();
+    assert_eq!(r.status(), 422);
+    assert!(r.text().await.unwrap().contains("no release"));
 }
