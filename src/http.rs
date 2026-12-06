@@ -372,8 +372,9 @@ pub(crate) static SNAPSHOT_WINDOW: std::sync::Mutex<
 > = std::sync::Mutex::new(None);
 
 async fn snapshot(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
-    // Taken before the body is parsed, so a queued request holds only its raw bytes. The route
-    // layer has already admitted the request.
+    // Taken before the body is parsed, so a queued request holds its raw bytes (already buffered by
+    // the Bytes extractor, up to the body limit) but not a parsed copy. Waiters are not bounded; the
+    // route layer has already admitted each request, so only authenticated members can queue.
     let _gate = s.log_gate.lock().await;
     let b: SnapshotBody = match parse(&body) {
         Ok(b) => b,

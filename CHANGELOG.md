@@ -54,6 +54,9 @@ All notable changes to this project are documented here. The format follows
 - Hardening: validate snapshot vote and meta before install. `POST /raft/snapshot` refuses (422, logged) a snapshot
   whose last log id is beyond the leadership of its vote, or that is past the committed log id at the same index,
   before it reaches openraft's install assertions.
+- `POST /raft/append` and `POST /raft/snapshot` share a per-member gate: an append over HTTP waits while a snapshot
+  is checked and installed. A snapshot with a lower vote is passed to openraft, which answers with the higher vote;
+  an uncommitted vote is refused (422).
 
  - 2026-12-05
 
