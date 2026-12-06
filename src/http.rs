@@ -374,6 +374,12 @@ fn inconsistent_snapshot(
 
 /// Test-only pause point in `snapshot`: after its check and before the install, it signals
 /// `reached` and waits for `release`. Set by a unit test, and only ever set by that test.
+/// Microseconds the last snapshot install held the append gate (appends wait for it). Read by tests and
+/// for observability.
+#[doc(hidden)]
+pub static LAST_SNAPSHOT_HOLD_MICROS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 #[cfg(test)]
 pub(crate) static SNAPSHOT_WINDOW: std::sync::Mutex<
     Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
@@ -384,6 +390,7 @@ async fn snapshot(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
     // the Bytes extractor, up to the body limit) but not a parsed copy. Waiters are not bounded; the
     // route layer has already admitted each request, so only authenticated members can queue.
     let _gate = s.log_gate.lock().await;
+    let held = std::time::Instant::now();
     let b: SnapshotBody = match parse(&body) {
         Ok(b) => b,
         Err(r) => return r,
@@ -424,7 +431,12 @@ async fn snapshot(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
             release.notified().await;
         }
     }
-    reply(s.raft.install_full_snapshot(b.vote, snap).await)
+    let r = s.raft.install_full_snapshot(b.vote, snap).await;
+    LAST_SNAPSHOT_HOLD_MICROS.store(
+        held.elapsed().as_micros() as u64,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    reply(r)
 }
 
 /// Sends Raft messages to the other members' `/raft/*` routes.

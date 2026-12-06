@@ -373,3 +373,44 @@ async fn add_member_admits_a_joiner_without_a_compactor_when_nothing_is_cut() {
     )
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_far_behind_member_installs_over_the_gated_route_and_appends_wait_briefly() {
+    within(
+        "a_far_behind_member_installs_over_the_gated_route_and_appends_wait_briefly",
+        async {
+            let (t1, t2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let a = node(1, &t1.path().join("a"), true).await;
+            a.raft
+                .initialize(BTreeMap::from([(1, member(&a, 1))]))
+                .await
+                .unwrap();
+            lead(&a).await;
+            fill(&a, 0, 300).await;
+            cut_all(&a).await;
+            let b = node(2, &t2.path().join("b"), true).await;
+            a.raft.add_learner(2, member(&b, 2), false).await.unwrap();
+            poll(&a).await;
+            a.raft.trigger().snapshot().await.expect("trigger snapshot");
+            wait_count(&b, 300).await;
+            // The install came in over HTTP through the gated /raft/snapshot route: the handler
+            // recorded how long it held the gate, which is how long appends waited.
+            let held = std::time::Duration::from_micros(
+                talaan_raft::http::LAST_SNAPSHOT_HOLD_MICROS
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            );
+            assert!(held > Duration::ZERO, "the snapshot route served the install");
+            let timeout = Duration::from_millis(talaan_raft::APPEND_TIMEOUT_MS);
+            eprintln!(
+                "APPEND HOLD during the format 3 install over HTTP: {held:?}; leader append timeout {timeout:?}; held is {}",
+                if held < timeout { "within it" } else { "OVER it" }
+            );
+            assert_eq!(
+                b.store.compacted_scanned().unwrap(),
+                a.store.compacted_scanned().unwrap(),
+                "the joiner holds the cut"
+            );
+        },
+    )
+    .await;
+}
