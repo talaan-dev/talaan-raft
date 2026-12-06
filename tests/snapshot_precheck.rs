@@ -296,7 +296,7 @@ async fn a_lower_vote_passes_through_and_gets_the_higher_vote() {
         &base_b,
         "/raft/vote",
         &VoteRequest::<TypeConfig> {
-            vote: higher.clone(),
+            vote: higher,
             last_log_id: None,
             leadership_transfer_from: None,
         },
