@@ -205,6 +205,20 @@ mod tests {
     }
 
     #[test]
+    fn a_dns_name_shaped_like_another_member_does_not_change_the_id() {
+        // The DNS SAN reads `urn:talaan:<C>:member:8`; only the URI SAN may name the member.
+        let id = peer_identity(C, &san_fixture("member7_dns_member8")).unwrap();
+        assert_eq!(id.id, 7);
+    }
+
+    #[test]
+    fn an_other_name_carrying_a_member_urn_is_refused() {
+        // The otherName holds a member URN; it must not be read as identity or as a second URI.
+        let err = peer_identity(C, &san_fixture("uri_and_othername")).unwrap_err();
+        assert!(err.contains("otherName"), "{err}");
+    }
+
+    #[test]
     fn a_certificate_with_any_other_san_shape_is_refused() {
         // Two URIs, the same URI twice, no SAN at all, DNS only (no URI), a URI with an IP or an
         // email, each is refused.
