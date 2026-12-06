@@ -75,6 +75,12 @@ All notable changes to this project are documented here. The format follows
 - **Breaking:** `Cluster::start` requires a network whose client implements `RaftNetworkV2`; the network is wrapped so
   that no send to a revoked member leaves the member.
 - The lock resolves openraft 0.10.2, the version talaan ships (openraft's 0.10.1 is still accepted by the requirement).
+- Hardening: validate snapshot vote and meta before install. `POST /raft/snapshot` refuses (422, logged) a snapshot
+  whose last log id is beyond the leadership of its vote, or that is past the committed log id at the same index,
+  before it reaches openraft's install assertions.
+- `POST /raft/append` and `POST /raft/snapshot` share a per-member gate: an append over HTTP waits while a snapshot
+  is checked and installed. A snapshot with a lower vote is passed to openraft, which answers with the higher vote;
+  an uncommitted vote is refused (422).
 
  - 2026-12-05
 
