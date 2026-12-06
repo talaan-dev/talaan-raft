@@ -85,6 +85,8 @@ All notable changes to this project are documented here. The format follows
 - While a member installs a snapshot, appends to it wait (the gate covers the check and the install). A large install
   can make the leader's appends to that member time out; the leader retries them. A 2-member cluster can't commit
   during a snapshot install, so run 3 or more members.
+- An empty cluster secret sends no `Authorization` header (`HttpNetwork`, `HttpForwarder`), for members that
+  authenticate by certificate only. The routers still refuse a missing or empty bearer in `Secret` mode.
 
 ## [0.6.0] - 2026-12-05
 
