@@ -220,6 +220,13 @@ async fn serve_tls(app: axum::Router, expired: bool) -> (SocketAddr, Arc<AtomicU
     (addr, accepted)
 }
 
+/// Awaits `f`, failing the test after 20 s instead of hanging it.
+async fn within<F: std::future::Future>(f: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(20), f)
+        .await
+        .expect("the test connection stalled for 20 s")
+}
+
 /// One HTTP/1.1 connection over TLS, driven by hand. Every request goes over this one socket, so the
 /// accepted count is exact. A pooled client (reqwest) can open a second socket while the first is
 /// still going back to its pool, which made these tests flaky under load.
@@ -229,16 +236,22 @@ struct OneConnection {
 
 impl OneConnection {
     async fn open(port: u16, member: &str) -> Self {
-        let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-        let tls = TlsConnector::from(client_config(member))
-            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        let tcp = within(TcpStream::connect(("127.0.0.1", port)))
             .await
             .unwrap();
-        let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+        let tls = within(
+            TlsConnector::from(client_config(member))
+                .connect(ServerName::try_from("localhost").unwrap(), tcp),
+        )
+        .await
+        .unwrap();
+        let (sender, conn) = within(hyper::client::conn::http1::handshake(TokioIo::new(tls)))
             .await
             .unwrap();
         tokio::spawn(async move {
-            let _ = conn.await;
+            if let Err(e) = conn.await {
+                eprintln!("test connection ended: {e}");
+            }
         });
         Self { sender }
     }
@@ -257,10 +270,10 @@ impl OneConnection {
             .header(header::AUTHORIZATION, format!("Bearer {SECRET}"))
             .body(Full::new(body.as_bytes()))
             .unwrap();
-        self.sender.ready().await.unwrap();
-        let resp = self.sender.send_request(req).await.unwrap();
+        within(self.sender.ready()).await.unwrap();
+        let resp = within(self.sender.send_request(req)).await.unwrap();
         let status = resp.status();
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let bytes = within(resp.into_body().collect()).await.unwrap().to_bytes();
         (status, String::from_utf8(bytes.to_vec()).unwrap())
     }
 }
