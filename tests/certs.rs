@@ -174,6 +174,7 @@ async fn single_member(tmp: &Path) -> (Arc<Directory>, TalaanRaft, Arc<Access>) 
         assert!(Instant::now() < deadline, "no leader elected");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    wait_membership_committed(&raft).await;
     (dir, raft, cluster.access())
 }
 
@@ -455,6 +456,7 @@ async fn release_polls_skip_a_revoked_member() {
         api_url: String::new(),
     };
     raft.add_learner(7, member, false).await.unwrap();
+    wait_membership_committed(&raft).await;
     access.observe_release(7, Some("0.7.0".into()));
     talaan_raft::revoke_member(&raft, &access, 7).await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -497,6 +499,7 @@ async fn revoke_waits_for_an_uncommitted_membership_change() {
     // Member 2 is a learner that nothing can reach, so it is committed (one voter is a majority) but
     // never caught up. Its release is unknown, so the gate stops a Revoke.
     raft.add_learner(2, member_entry(2), false).await.unwrap();
+    wait_membership_committed(&raft).await;
     let refused = talaan_raft::revoke_member(&raft, &access, 7)
         .await
         .unwrap_err();
@@ -615,6 +618,26 @@ async fn wait_for_leader(raft: &TalaanRaft, id: u64) {
         assert!(Instant::now() < deadline, "no leader {id} elected");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// Wait until the membership is committed with no pending change, the state `revoke_member` gates
+/// on. A leader is elected before its membership entry commits, so a Revoke right after forming or
+/// changing membership can be refused.
+async fn wait_membership_committed(raft: &TalaanRaft) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            {
+                let m = raft.metrics();
+                let m = m.borrow_watched();
+                if m.membership_config == m.committed_membership_config {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the membership change never committed");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
