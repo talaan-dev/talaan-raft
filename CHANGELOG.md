@@ -39,6 +39,8 @@ All notable changes to this project are documented here. The format follows
   requires `https://` raft URLs for membership changes (`Access::https_only`): `add_member` and
   `set_addresses` refuse `http://` and `local://`. Other routers keep the old rule.
 - **`/raft/release` reads at most 4 KiB.** A peer's answer over that size is treated as unknown.
+- A client built with a member certificate does not follow redirects.
+- `forward::router_with_auth` in `Either` or `Certificate` also requires `https://` raft URLs, the same rule as `router_with_auth`.
 - **Status gains `mode`, `accepted_member_spki` and `cert_issuer_spki`**, optional and omitted when unset, so
   old readers and writers both work. The HTTP status route reports `mode` from the router's `Auth`.
 - `set_addresses` takes the member's `&Access` (for the https-only rule).
