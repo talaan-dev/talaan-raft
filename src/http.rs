@@ -151,8 +151,8 @@ pub fn router_with_auth(
     Router::new()
         .merge(protocol)
         .merge(membership)
-        // Unauthenticated on purpose: the release is the only thing it exposes, and it is read before a
-        // joiner is a member, so no credential can be sent to it.
+        // Unauthenticated on purpose: each exposes one fact (the release; whether this member runs a
+        // compactor), read before a joiner is a member, so no credential can be sent to it.
         .route("/raft/release", axum::routing::get(release_route))
         .route("/raft/compaction", axum::routing::get(compaction))
         .route_layer(axum::middleware::from_fn_with_state(
