@@ -654,9 +654,36 @@ async fn a_new_leader_with_a_pre_cut_snapshot_does_not_stall_the_cut_members() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
 
-            // A new write on the new leader must reach every member within 20 s.
-            fill(&b, 30, 1).await;
+            // A new write on the new leader must reach every member within 20 s. The leader refuses
+            // writes ("new leader is catching up") until its own term's entry commits, which needs
+            // the other members to answer: retry the write for the whole bound.
             let t = Instant::now();
+            loop {
+                let d = b.dir.clone();
+                let r = tokio::task::spawn_blocking(move || {
+                    d.add(
+                        &admin(),
+                        Entry::new(format!("uid=u30,ou=people,{SUFFIX}"))
+                            .with("objectClass", &["top", "inetOrgPerson"])
+                            .with("uid", &["u30"])
+                            .with("cn", &["u30"])
+                            .with("sn", &["u30"]),
+                    )
+                    .map_err(|e| format!("{e:?}"))
+                })
+                .await
+                .unwrap();
+                match r {
+                    Ok(_) => break,
+                    Err(e) => {
+                        assert!(
+                            t.elapsed() < Duration::from_secs(20),
+                            "the new leader never accepted a write: {e}"
+                        );
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                }
+            }
             for n in [&a, &c] {
                 while count(&n.dir) < 31 {
                     assert!(
