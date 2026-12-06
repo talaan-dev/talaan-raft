@@ -6,6 +6,8 @@
 //! 6f1c2f5e-8d7a-4c3b-9a21-0e5d7b8c9a10.
 
 use axum::Extension;
+use axum::http::{Method, Request, StatusCode, header};
+use http_body_util::{BodyExt, Full};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use hyper_util::service::TowerToHyperService;
@@ -172,6 +174,7 @@ async fn single_member(tmp: &Path) -> (Arc<Directory>, TalaanRaft, Arc<Access>) 
         assert!(Instant::now() < deadline, "no leader elected");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    wait_membership_committed(&raft).await;
     (dir, raft, cluster.access())
 }
 
@@ -218,6 +221,64 @@ async fn serve_tls(app: axum::Router, expired: bool) -> (SocketAddr, Arc<AtomicU
     (addr, accepted)
 }
 
+/// Awaits `f`, failing the test after 20 s instead of hanging it.
+async fn within<F: std::future::Future>(f: F) -> F::Output {
+    tokio::time::timeout(Duration::from_secs(20), f)
+        .await
+        .expect("the test connection stalled for 20 s")
+}
+
+/// One HTTP/1.1 connection over TLS, driven by hand. Every request goes over this one socket, so the
+/// accepted count is exact. A pooled client (reqwest) can open a second socket while the first is
+/// still going back to its pool, which made these tests flaky under load.
+struct OneConnection {
+    sender: hyper::client::conn::http1::SendRequest<Full<&'static [u8]>>,
+}
+
+impl OneConnection {
+    async fn open(port: u16, member: &str) -> Self {
+        let tcp = within(TcpStream::connect(("127.0.0.1", port)))
+            .await
+            .unwrap();
+        let tls = within(
+            TlsConnector::from(client_config(member))
+                .connect(ServerName::try_from("localhost").unwrap(), tcp),
+        )
+        .await
+        .unwrap();
+        let (sender, conn) = within(hyper::client::conn::http1::handshake(TokioIo::new(tls)))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            if let Err(e) = conn.await {
+                eprintln!("test connection ended: {e}");
+            }
+        });
+        Self { sender }
+    }
+
+    /// Sends one request with the cluster secret and returns the status and the whole body.
+    async fn send(
+        &mut self,
+        method: Method,
+        path: &str,
+        body: &'static str,
+    ) -> (StatusCode, String) {
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, "localhost")
+            .header(header::AUTHORIZATION, format!("Bearer {SECRET}"))
+            .body(Full::new(body.as_bytes()))
+            .unwrap();
+        within(self.sender.ready()).await.unwrap();
+        let resp = within(self.sender.send_request(req)).await.unwrap();
+        let status = resp.status();
+        let bytes = within(resp.into_body().collect()).await.unwrap().to_bytes();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_revoke_applied_mid_connection_refuses_the_next_request() {
     let tmp = tempfile::tempdir().unwrap();
@@ -228,23 +289,11 @@ async fn a_revoke_applied_mid_connection_refuses_the_next_request() {
     let (addr, accepted) = serve_tls(app, false).await;
 
     // Member 7 is a member of the cluster; its certificate is the one the client presents.
-    let identity = [fixture("member7.key"), fixture("member7.pem")].concat();
-    let client = reqwest::Client::builder()
-        .tls_certs_only([reqwest::Certificate::from_pem(&fixture("root.pem")).unwrap()])
-        .identity(reqwest::Identity::from_pem(&identity).unwrap())
-        .build()
-        .unwrap();
-    let status_url = format!("https://localhost:{}/raft/status", addr.port());
-    let forward_url = format!("https://localhost:{}/raft/forward", addr.port());
+    let mut conn = OneConnection::open(addr.port(), "member7").await;
 
-    let first = client
-        .get(&status_url)
-        .bearer_auth(SECRET)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(first.status(), 200, "a live, unrevoked member is served");
-    let st: talaan_raft::Status = first.json().await.unwrap();
+    let (status, body) = conn.send(Method::GET, "/raft/status", "").await;
+    assert_eq!(status, 200, "a live, unrevoked member is served");
+    let st: talaan_raft::Status = serde_json::from_str(&body).unwrap();
     assert_eq!(
         st.release.as_deref(),
         Some("0.7.0"),
@@ -254,38 +303,22 @@ async fn a_revoke_applied_mid_connection_refuses_the_next_request() {
     talaan_raft::revoke_member(&raft, &access, 7).await.unwrap();
     assert!(access.is_revoked(7));
 
-    // The same connection (one accepted socket for both requests) now gets 403 on both routers.
-    let second = client
-        .get(&status_url)
-        .bearer_auth(SECRET)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(second.status(), 403);
-    assert!(second.text().await.unwrap().contains("removed"));
-    let forwarded = client
-        .post(&forward_url)
-        .bearer_auth(SECRET)
-        .body("{}")
-        .send()
-        .await
-        .unwrap();
+    // The same connection (one accepted socket for every request) now gets 403 on both routers.
+    let (status, body) = conn.send(Method::GET, "/raft/status", "").await;
+    assert_eq!(status, 403);
+    assert!(body.contains("removed"));
+    let (status, _) = conn.send(Method::POST, "/raft/forward", "{}").await;
     assert_eq!(
-        forwarded.status(),
-        403,
+        status, 403,
         "the forward route refuses a removed member too"
     );
     // The other Raft routes are behind the same check, so a removed member is refused before any
     // body is read or handler runs.
     for route in ["append", "vote", "prevote", "snapshot"] {
-        let r = client
-            .post(format!("https://localhost:{}/raft/{route}", addr.port()))
-            .bearer_auth(SECRET)
-            .body("{}")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 403, "/raft/{route} refuses a removed member");
+        let (status, _) = conn
+            .send(Method::POST, &format!("/raft/{route}"), "{}")
+            .await;
+        assert_eq!(status, 403, "/raft/{route} refuses a removed member");
     }
     assert_eq!(
         accepted.load(Ordering::SeqCst),
@@ -300,18 +333,11 @@ async fn an_expired_identity_is_refused_on_a_live_connection() {
     let (_dir, raft, access) = single_member(tmp.path()).await;
     let app = talaan_raft::http::router(raft, SECRET.into(), access);
     let (addr, accepted) = serve_tls(app, true).await;
-    let identity = [fixture("member7.key"), fixture("member7.pem")].concat();
-    let client = reqwest::Client::builder()
-        .tls_certs_only([reqwest::Certificate::from_pem(&fixture("root.pem")).unwrap()])
-        .identity(reqwest::Identity::from_pem(&identity).unwrap())
-        .build()
-        .unwrap();
-    let url = format!("https://localhost:{}/raft/status", addr.port());
+    let mut conn = OneConnection::open(addr.port(), "member7").await;
     for _ in 0..2 {
-        let r = client.get(&url).bearer_auth(SECRET).send().await.unwrap();
+        let (status, _) = conn.send(Method::GET, "/raft/status", "").await;
         assert_eq!(
-            r.status(),
-            401,
+            status, 401,
             "an expired identity is refused, on the same connection"
         );
     }
@@ -430,6 +456,7 @@ async fn release_polls_skip_a_revoked_member() {
         api_url: String::new(),
     };
     raft.add_learner(7, member, false).await.unwrap();
+    wait_membership_committed(&raft).await;
     access.observe_release(7, Some("0.7.0".into()));
     talaan_raft::revoke_member(&raft, &access, 7).await.unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -472,6 +499,7 @@ async fn revoke_waits_for_an_uncommitted_membership_change() {
     // Member 2 is a learner that nothing can reach, so it is committed (one voter is a majority) but
     // never caught up. Its release is unknown, so the gate stops a Revoke.
     raft.add_learner(2, member_entry(2), false).await.unwrap();
+    wait_membership_committed(&raft).await;
     let refused = talaan_raft::revoke_member(&raft, &access, 7)
         .await
         .unwrap_err();
@@ -590,6 +618,26 @@ async fn wait_for_leader(raft: &TalaanRaft, id: u64) {
         assert!(Instant::now() < deadline, "no leader {id} elected");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// Wait until the membership is committed with no pending change, the state `revoke_member` gates
+/// on. A leader is elected before its membership entry commits, so a Revoke right after forming or
+/// changing membership can be refused.
+async fn wait_membership_committed(raft: &TalaanRaft) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            {
+                let m = raft.metrics();
+                let m = m.borrow_watched();
+                if m.membership_config == m.committed_membership_config {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the membership change never committed");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

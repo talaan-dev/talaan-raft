@@ -31,6 +31,8 @@ x509-parser = "0.18.1"
 tracing = "0.1.44"
 
 [dev-dependencies]
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
 talaan-store-redb = { git = "https://github.com/talaan-dev/talaan-store-redb", rev = "0de3731a934361d41d3dc342c6826b2a1d155f8a" }
 tempfile = "3.27.0"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

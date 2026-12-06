@@ -39,7 +39,8 @@ All notable changes to this project are documented here. The format follows
 - Snapshot format 2 carries the revoked set. A snapshot without a `format` key is format 1, the 0.7.1 shape. A
   member refuses a snapshot format it does not know.
 - `tls::server_config` (the Raft listener's TLS config: session resumption and TLS 1.3 tickets off) and
-  `tls::peer_identity` (the member id and `notAfter` of a client certificate's URI SAN). The server binary
+  `tls::peer_identity` (the member id and `notAfter` of a client certificate's URI SAN; the identity comes from the
+  one member URI SAN, DNS names may sit next to it, and other SAN types are refused). The server binary
   attaches the identity to each connection; the routers refuse an expired one (401) or a revoked one (403)
   before any handler runs.
 - `Cluster::with_release` and `Cluster::access`. Status reports `release`. `revoke_member` and `poll_releases`.
@@ -85,7 +86,7 @@ All notable changes to this project are documented here. The format follows
   can make the leader's appends to that member time out; the leader retries them. A 2-member cluster can't commit
   during a snapshot install, so run 3 or more members.
 
- - 2026-12-05
+## [0.6.0] - 2026-12-05
 
 ### Changed
 - **An append that carries entries may wait up to 400 ms for a follower's answer** (it waited 100 ms, openraft's
