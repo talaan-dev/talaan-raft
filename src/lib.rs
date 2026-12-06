@@ -18,6 +18,7 @@ mod store;
 pub mod tls;
 
 pub use access::{Access, RELEASE_MAX_AGE};
+pub use http::Auth;
 
 use openraft::Raft;
 use openraft::network::v2::RaftNetworkV2;
@@ -434,6 +435,15 @@ pub struct Status {
     /// The release the member runs. A 0.7.1 member reports none, which the version gate counts as old.
     #[serde(default)]
     pub release: Option<String>,
+    /// The Raft routes' admission mode: `secret`, `both` or `certs`. Absent from a member that predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    /// SPKI pins of the member intermediates this member accepts (certificate mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_member_spki: Option<Vec<String>>,
+    /// SPKI pin of the intermediate that signed this member's own Raft certificate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_issuer_spki: Option<String>,
 }
 
 pub fn status(raft: &TalaanRaft) -> Status {
@@ -452,13 +462,26 @@ pub fn status(raft: &TalaanRaft) -> Status {
             .map(|(id, n)| (*id, n.clone()))
             .collect(),
         release: None,
+        mode: None,
+        accepted_member_spki: None,
+        cert_issuer_spki: None,
     }
 }
 
 /// A client for release reads: it never follows a redirect, so a read goes only to the URL it was given.
 /// With `ca_pem`, it trusts only the certificates in that PEM (as `http::client`).
 pub fn release_client(ca_pem: Option<&[u8]>) -> Result<reqwest::Client, String> {
-    http::client_builder(ca_pem)?
+    release_client_with_identity(ca_pem, None)
+}
+
+/// [`release_client`] that also presents `identity` (this member's certificate and key). A TLS listener
+/// asks for a client certificate at the handshake, so a member in certificate mode reads a joiner's
+/// release with it. `None` is `release_client`.
+pub fn release_client_with_identity(
+    ca_pem: Option<&[u8]>,
+    identity: Option<reqwest::Identity>,
+) -> Result<reqwest::Client, String> {
+    http::client_builder_with_identity(ca_pem, identity)?
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(2))
         .build()
@@ -494,11 +517,30 @@ pub(crate) async fn fetch_compacts(client: &reqwest::Client, raft_url: &str) -> 
 /// asked. No credential is sent: the route exposes only the release string.
 pub(crate) async fn fetch_release(client: &reqwest::Client, raft_url: &str) -> Option<String> {
     let url = format!("{}/raft/release", raft_url.trim_end_matches('/'));
-    match client.get(url).send().await {
-        Ok(r) if r.status().is_success() => r.json::<Option<String>>().await.ok().flatten(),
-        _ => None,
+    let Ok(mut r) = client.get(url).send().await else {
+        return None;
+    };
+    if !r.status().is_success() {
+        return None;
     }
+    // The answer is one JSON string or null: a peer that sends more is not read past the cap.
+    let mut body = Vec::new();
+    loop {
+        match r.chunk().await {
+            Ok(Some(chunk)) if body.len() + chunk.len() <= RELEASE_BODY_MAX => {
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            _ => return None,
+        }
+    }
+    serde_json::from_slice::<Option<String>>(&body)
+        .ok()
+        .flatten()
 }
+
+/// The largest `/raft/release` answer read from a peer (bytes).
+const RELEASE_BODY_MAX: usize = 4 * 1024;
 
 /// Why a membership change did not happen.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -553,14 +595,21 @@ fn url_ok(u: &str, schemes: &[&str]) -> bool {
     })
 }
 
-pub(crate) fn check_member(m: &Member) -> Result<(), MemberError> {
+/// `https_only`: in certificate mode a raft URL must be `https://` (a `local://` test URL or a plain
+/// `http://` one is refused). Otherwise `http` and `local` are accepted too.
+pub(crate) fn check_member(m: &Member, https_only: bool) -> Result<(), MemberError> {
     let bad = |what: &str, u: &str| {
         Err(MemberError::Refused(format!(
             "{what} {u:?} is not a valid URL"
         )))
     };
     // local:// is the in-process test network (`local::LocalNetwork`).
-    if !url_ok(&m.raft_url, &["http", "https", "local"]) {
+    let schemes: &[&str] = if https_only {
+        &["https"]
+    } else {
+        &["http", "https", "local"]
+    };
+    if !url_ok(&m.raft_url, schemes) {
         return bad("raft_url", &m.raft_url);
     }
     if !url_ok(&m.ldap_url, &["ldap", "ldaps"]) {
@@ -583,7 +632,7 @@ pub async fn add_member(
     member: Member,
     voter: bool,
 ) -> Result<Status, MemberError> {
-    check_member(&member)?;
+    check_member(&member, access.https_only())?;
     let _one = MEMBERSHIP.lock().await;
     let now = ensure_leader(raft)?;
     if access.is_revoked(id) {
@@ -665,10 +714,11 @@ pub async fn revoke_member(
 /// been moved. Run on the leader.
 pub async fn set_addresses(
     raft: &TalaanRaft,
+    access: &Access,
     id: u64,
     member: Member,
 ) -> Result<Status, MemberError> {
-    check_member(&member)?;
+    check_member(&member, access.https_only())?;
     let _one = MEMBERSHIP.lock().await;
     let now = ensure_leader(raft)?;
     if !now.members.contains_key(&id) {

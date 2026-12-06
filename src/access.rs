@@ -46,6 +46,8 @@ pub struct Access {
     cut: AtomicBool,
     /// Polled compaction capability of each other member, with when it was read.
     seen_compacts: Mutex<BTreeMap<u64, (Instant, bool)>>,
+    /// Set in certificate mode: member raft URLs must be https.
+    https_only: AtomicBool,
 }
 
 struct Release {
@@ -63,6 +65,7 @@ impl Access {
             compacts: AtomicBool::new(false),
             cut: AtomicBool::new(false),
             seen_compacts: Mutex::new(BTreeMap::new()),
+            https_only: AtomicBool::new(false),
         }
     }
 
@@ -92,6 +95,16 @@ impl Access {
             .lock()
             .unwrap()
             .insert(id, (Instant::now(), compacts));
+    }
+
+    /// Whether member raft URLs must be `https://` (certificate mode). Membership changes refuse others.
+    pub fn https_only(&self) -> bool {
+        self.https_only.load(Ordering::SeqCst)
+    }
+
+    /// Require `https://` raft URLs from now on. Set by `http::router_with_auth` in any mode but secret.
+    pub(crate) fn require_https(&self) {
+        self.https_only.store(true, Ordering::SeqCst);
     }
 
     /// Set this member's release and the minimum release for the gate. Only the first call counts.

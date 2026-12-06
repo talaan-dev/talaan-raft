@@ -50,6 +50,25 @@ All notable changes to this project are documented here. The format follows
   credential and exposes only the release string. Revoked members are not asked. Until a member calls `with_release`, the gate fails
   closed, so `add_member` refuses every joiner.
 
+- **Client identity for certificate mode.** `HttpNetwork::with_identity`, `HttpForwarder::with_identity`,
+  `release_client_with_identity` and `http::client_builder_with_identity` take an optional `reqwest::Identity`
+  (the member's certificate and key), so a member presents it to the peers that ask for one. `None` is the
+  old behaviour.
+- **`http::Auth` and `http::router_with_auth`, `forward::router_with_auth`.** `Auth::Secret` (the default:
+  the bearer secret on every route, a certificate ignored), `Auth::Either` (`both`: a verified member
+  certificate or the secret) and `Auth::Certificate` (`certs`: a verified member certificate only). The
+  protocol routes, `/raft/forward` and `/raft/status` follow it. The membership routes (`/raft/members*`)
+  take the secret only in every mode. `router_with_auth` takes the client that reads a joiner's release, so
+  the joiner's CA and this member's certificate are used. A router in `Either` or `Certificate` also
+  requires `https://` raft URLs for membership changes (`Access::https_only`): `add_member` and
+  `set_addresses` refuse `http://` and `local://`. Other routers keep the old rule.
+- **`/raft/release` reads at most 4 KiB.** A peer's answer over that size is treated as unknown.
+- A client built with a member certificate does not follow redirects.
+- `forward::router_with_auth` in `Either` or `Certificate` also requires `https://` raft URLs, the same rule as `router_with_auth`.
+- **Status gains `mode`, `accepted_member_spki` and `cert_issuer_spki`**, optional and omitted when unset, so
+  old readers and writers both work. The HTTP status route reports `mode` from the router's `Auth`.
+- `set_addresses` takes the member's `&Access` (for the https-only rule).
+
 ### Changed
 - **Breaking:** `http::router`, `http::router_with_body_limit`, `forward::router` and `forward::router_with_body_limit`
   take the member's `Arc<Access>` (from `Cluster::access`). `add_member` takes `&Access`.
