@@ -58,6 +58,8 @@ All notable changes to this project are documented here. The format follows
 - `POST /raft/append` and `POST /raft/snapshot` share a per-member gate: an append over HTTP waits while a snapshot
   is checked and installed. A snapshot with a lower vote is passed to openraft, which answers with the higher vote;
   an uncommitted vote is refused (422).
+- An empty cluster secret sends no `Authorization` header (`HttpNetwork`, `HttpForwarder`), for members that
+  authenticate by certificate only. The routers still refuse a missing or empty bearer in `Secret` mode.
 
 ## [0.6.0] - 2026-12-05
 

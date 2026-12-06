@@ -46,12 +46,14 @@ pub struct HttpForwarder {
 }
 
 impl HttpForwarder {
-    /// `ca_pem`: as for `HttpNetwork::with_ca` (https:// raft URLs verified against it only).
+    /// `ca_pem`: as for `HttpNetwork::with_ca` (https:// raft URLs verified against it only). An empty
+    /// secret sends no Authorization header (for certificate-only members).
     pub fn new(cluster: Cluster, secret: String, ca_pem: Option<&[u8]>) -> Result<Self, String> {
         Self::with_identity(cluster, secret, ca_pem, None)
     }
 
     /// Like `new`, presenting `identity` (this member's certificate and key) to the leader when it asks.
+    /// An empty secret sends no Authorization header (for certificate-only members).
     pub fn with_identity(
         cluster: Cluster,
         secret: String,
@@ -104,10 +106,7 @@ impl HttpForwarder {
             };
             tries += 1;
             let url = format!("{}/raft/forward", leader.raft_url.trim_end_matches('/'));
-            let sent = self
-                .client
-                .post(&url)
-                .bearer_auth(&self.secret)
+            let sent = crate::http::with_secret(self.client.post(&url), &self.secret)
                 .timeout(REQUEST_TIMEOUT)
                 .json(&body)
                 .send()
