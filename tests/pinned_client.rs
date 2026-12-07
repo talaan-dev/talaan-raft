@@ -106,6 +106,25 @@ async fn without_pins_the_root_issued_leaf_is_accepted_as_before() {
 }
 
 #[tokio::test]
+async fn a_root_issued_leaf_beside_a_copy_of_the_pinned_intermediate_is_refused() {
+    // The leaf is signed by the root, not by the intermediate. The intermediate's pin matches and it is
+    // presented in the chain, but it did not sign the leaf, so it cannot vouch for it.
+    let pki = pki();
+    let port = serve(&common::Leaf {
+        cert_pem: format!("{}{}", pki.direct_server.cert_pem, pki.intermediate_pem),
+        key_pem: pki.direct_server.key_pem.clone(),
+    })
+    .await;
+    let pins = [pki.intermediate_pin.clone()];
+    let builder =
+        talaan_raft::http::client_builder_pinned(pki.root_pem.as_bytes(), &pins, None).unwrap();
+    assert!(
+        !fetches(builder, port).await,
+        "a pinned intermediate that did not sign the leaf must not vouch for it"
+    );
+}
+
+#[tokio::test]
 async fn a_wrong_pin_refuses_the_pinned_chain() {
     let pki = pki();
     let port = serve(&pki.pinned_server).await;

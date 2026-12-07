@@ -25,6 +25,8 @@ pub struct Leaf {
 
 pub struct Pki {
     pub root_pem: String,
+    /// The intermediate's certificate, PEM (for a chain that presents it beside a leaf it did not sign).
+    pub intermediate_pem: String,
     /// The `sha256/<base64>` SPKI pin of the intermediate, in the config form.
     pub intermediate_pin: String,
     members: BTreeMap<u64, Leaf>,
@@ -89,6 +91,7 @@ fn build() -> Pki {
     let direct_server = issue(vec![dns("localhost")], server(), &root_issuer);
     Pki {
         root_pem: root.pem(),
+        intermediate_pem: int.pem(),
         intermediate_pin: talaan_raft::tls::spki_pin(int.der()).unwrap(),
         members,
         pinned_server,

@@ -27,7 +27,7 @@ futures-util = "0.3"
 axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json"] }
 rustls = { version = "0.23.46", default-features = false, features = ["std", "aws_lc_rs"] }
-x509-parser = "0.18.1"
+x509-parser = { version = "0.18.1", features = ["verify-aws"] }
 sha2 = "0.10.9"
 base64 = "0.23.1"
 tracing = "0.1.44"

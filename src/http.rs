@@ -652,8 +652,8 @@ pub fn client_builder_pinned(
     Ok(b)
 }
 
-/// The standard chain check, then the pin: some intermediate the server presents must have an SPKI
-/// pin in `pins`.
+/// The chain check through a pinned intermediate: the server's leaf must be signed by an intermediate the
+/// server presents whose SPKI pin is in `pins`.
 #[derive(Debug)]
 struct PinnedVerifier {
     inner: Arc<rustls::client::WebPkiServerVerifier>,
@@ -669,19 +669,29 @@ impl rustls::client::danger::ServerCertVerifier for PinnedVerifier {
         ocsp: &[u8],
         now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        let verified =
-            self.inner
-                .verify_server_cert(end_entity, intermediates, server_name, ocsp, now)?;
-        let pinned = intermediates
+        // The signer is chosen by signature: a presented intermediate counts only if it is pinned and
+        // its key verifies the leaf. The chain is then checked from that intermediate alone, so a copy of
+        // a pinned certificate presented beside a leaf it did not sign cannot stand in for it.
+        for pinned in intermediates
             .iter()
-            .any(|c| crate::tls::spki_pin(c.as_ref()).is_some_and(|p| self.pins.contains(&p)));
-        if pinned {
-            Ok(verified)
-        } else {
-            Err(rustls::Error::General(
-                "server certificate chain has no pinned member intermediate".into(),
-            ))
+            .filter(|c| crate::tls::spki_pin(c.as_ref()).is_some_and(|p| self.pins.contains(&p)))
+        {
+            if !crate::tls::signed_by(end_entity.as_ref(), pinned.as_ref()) {
+                continue;
+            }
+            if let Ok(verified) = self.inner.verify_server_cert(
+                end_entity,
+                std::slice::from_ref(pinned),
+                server_name,
+                ocsp,
+                now,
+            ) {
+                return Ok(verified);
+            }
         }
+        Err(rustls::Error::General(
+            "server certificate is not signed by a pinned member intermediate".into(),
+        ))
     }
 
     fn verify_tls12_signature(
