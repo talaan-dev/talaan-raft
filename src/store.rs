@@ -504,6 +504,7 @@ pub(crate) fn open(
     let a: Applied = get_meta(&db, "applied")
         .map_err(|e| e.to_string())?
         .unwrap_or_default();
+    access.set_committed(&a.membership);
     access.replace_revoked(a.revoked);
     // A cut that predates this start still needs every joiner to have a compactor (`add_member`).
     if sm.scanned().map_err(|e| e.to_string())? > 0 {
@@ -837,6 +838,7 @@ impl StateMachine {
             t.remove("installing").map_err(ioe)?;
         }
         tx.commit().map_err(ioe)?;
+        self.access.set_committed(&a.membership);
         self.access.replace_revoked(revoked);
         Ok(())
     }
@@ -1034,6 +1036,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             let log_id = entry.log_id();
             let mut revoked = None;
             let mut compact = None;
+            let mut membership = false;
             let out = match entry.payload {
                 EntryPayload::Blank => vec![],
                 EntryPayload::Normal(Entry::Events(batch)) => {
@@ -1062,6 +1065,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                 }
                 EntryPayload::Membership(m) => {
                     a.membership = StoredMembershipOf::<TypeConfig>::new(Some(log_id), m);
+                    membership = true;
                     vec![]
                 }
             };
@@ -1069,6 +1073,9 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             let sm = self.clone();
             let rec = a.clone();
             a = off(move || sm.commit_applied(compact, rec)).await?;
+            if membership {
+                self.access.set_committed(&a.membership);
+            }
             // Only after the record above: a crash in between replays the Revoke, and inserting twice is a no-op.
             if let Some(id) = revoked {
                 self.access.add_revoked(id);

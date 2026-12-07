@@ -6,6 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Certificate modes (`Either` and `Certificate`): the sender id in a Raft message (the vote's candidate, the
+  append's or snapshot's leader) must equal the certificate's member id. Secret mode is unchanged.
+- Certificate modes: a node with no committed membership admits a certificate only for an id it was given.
+  `form` gives it the founder ids, and `Cluster::admit_before_membership(ids)` gives them to a joiner. An unset
+  list admits none (fail closed). Once a membership is committed, any certificate the listener
+  verified and that is not revoked is admitted, subject to the sender rule. Revoked members stay refused.
+- Forward from a certificate is admitted only for an id in the leader's latest membership in its log.
+- Outbound: `http::client_builder_pinned`, `HttpNetwork::with_identity_pinned` and
+  `HttpForwarder::with_identity_pinned` require a pinned member intermediate (SPKI pin) to have signed the
+  server leaf. With no pins they behave as the existing constructors, which are unchanged.
+
 ### Added
 - **Cluster compaction in windows (0.8.0).** `Cluster::compact(before)` runs on the leader and cuts the
   directory's history one window at a time: each window is one log entry, `{"compact":{"before":N}}`

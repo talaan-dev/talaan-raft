@@ -12,7 +12,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use openraft::alias::{SnapshotOf, VoteOf};
+use openraft::alias::{SnapshotOf, StoredMembershipOf, VoteOf};
 use openraft::errors::{RPCError, ReplicationClosed, StreamingError, Unreachable};
 use openraft::network::{Backoff, RPCOption, v2::RaftNetworkV2};
 use openraft::raft::{
@@ -50,6 +50,13 @@ pub struct Access {
     scan: OnceLock<Arc<dyn crate::Compactor>>,
     /// Set in certificate mode: member raft URLs must be https.
     https_only: AtomicBool,
+    /// Whether a membership has been committed here (false for an uninitialized member). Written where a
+    /// membership entry applies, a snapshot installs, or the store opens.
+    committed: AtomicBool,
+    /// The ids a certificate may name before a membership is committed (see `Cluster::admit_before_membership`).
+    admit: RwLock<BTreeSet<u64>>,
+    /// This member's raft, set by `Cluster::start`; forward reads its effective membership through it.
+    raft: OnceLock<crate::TalaanRaft>,
 }
 
 struct Release {
@@ -69,7 +76,49 @@ impl Access {
             seen_compacts: Mutex::new(BTreeMap::new()),
             https_only: AtomicBool::new(false),
             scan: OnceLock::new(),
+            committed: AtomicBool::new(false),
+            admit: RwLock::new(BTreeSet::new()),
+            raft: OnceLock::new(),
         }
+    }
+
+    /// The ids a certificate may name before this member has a committed membership.
+    pub(crate) fn set_admit(&self, ids: impl IntoIterator<Item = u64>) {
+        *self.admit.write().unwrap() = ids.into_iter().collect();
+    }
+
+    /// Record the committed membership. A membership with no log id is none (an uninitialized member).
+    pub(crate) fn set_committed(&self, m: &StoredMembershipOf<TypeConfig>) {
+        self.committed.store(m.log_id().is_some(), Ordering::SeqCst);
+    }
+
+    /// Whether a verified certificate that names member `id` may send a Raft message (the certificate
+    /// modes; the message's sender must still be `id`). Once a membership is committed, any certificate is
+    /// admitted: a node's own view of membership can lag, so it is not an allow-list. Before that, only an
+    /// id this member was given (fail closed: unset means none). A revoked id is refused before this.
+    pub fn admits(&self, id: u64) -> bool {
+        self.committed.load(Ordering::SeqCst) || self.admit.read().unwrap().contains(&id)
+    }
+
+    /// Whether a forwarded write from a certificate that names member `id` is admitted: `id` must be in
+    /// this member's latest membership in its log, openraft's effective membership
+    /// (`RaftMetrics::membership_config`, which includes entries not yet committed). With no membership in
+    /// the log, only an id this member was given.
+    pub fn admits_forward(&self, id: u64) -> bool {
+        let effective = self.raft.get().and_then(|raft| {
+            let m = raft.metrics();
+            let m = openraft::rt::WatchReceiver::borrow_watched(&m);
+            let eff = m.membership_config.clone();
+            eff.log_id()
+                .is_some()
+                .then(|| eff.membership().nodes().any(|(n, _)| *n == id))
+        });
+        effective.unwrap_or_else(|| self.admit.read().unwrap().contains(&id))
+    }
+
+    /// Give this access the raft handle, so `admits_forward` reads the effective membership (`Cluster::start`).
+    pub(crate) fn set_raft(&self, raft: crate::TalaanRaft) {
+        let _ = self.raft.set(raft);
     }
 
     /// Give this access the store's scan point (set once, when the member opens its store).

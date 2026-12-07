@@ -11,6 +11,9 @@ use http_body_util::{BodyExt, Full};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use hyper_util::service::TowerToHyperService;
+use openraft::Vote;
+use openraft::alias::{SnapshotMetaOf, VoteOf};
+use openraft::raft::{AppendEntriesRequest, VoteRequest};
 use openraft::rt::WatchReceiver;
 use rustls::client::ClientConfig;
 use rustls::crypto::aws_lc_rs;
@@ -26,6 +29,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use talaan_core::Directory;
+use talaan_raft::TypeConfig;
+mod common;
+
 use talaan_raft::tls::{self, PeerIdentity};
 use talaan_raft::{Access, Cluster, Member, MemberError, TalaanRaft, local::LocalNetwork};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -45,10 +51,14 @@ fn fixture(name: &str) -> Vec<u8> {
     .unwrap()
 }
 
+/// The fixture root, and the run-time root that issues the per-member leaves (`common::pki`).
 fn roots() -> Arc<RootCertStore> {
     let mut roots = RootCertStore::empty();
     roots
         .add(CertificateDer::from_pem_slice(&fixture("root.pem")).unwrap())
+        .unwrap();
+    roots
+        .add(CertificateDer::from_pem_slice(common::pki().root_pem.as_bytes()).unwrap())
         .unwrap();
     Arc::new(roots)
 }
@@ -82,8 +92,21 @@ fn raft_listener_config() -> ServerConfig {
 
 /// A client that presents the given member's certificate and trusts the test root.
 fn client_config(member: &str) -> Arc<ClientConfig> {
-    let chain = vec![CertificateDer::from_pem_slice(&fixture(&format!("{member}.pem"))).unwrap()];
-    let key = PrivateKeyDer::from_pem_slice(&fixture(&format!("{member}.key"))).unwrap();
+    client_config_pem(
+        &fixture(&format!("{member}.pem")),
+        &fixture(&format!("{member}.key")),
+    )
+}
+
+/// A client that presents the run-time leaf of member `id` and trusts the test roots.
+fn client_config_for(id: u64) -> Arc<ClientConfig> {
+    let leaf = common::pki().member(id);
+    client_config_pem(leaf.cert_pem.as_bytes(), leaf.key_pem.as_bytes())
+}
+
+fn client_config_pem(cert: &[u8], key: &[u8]) -> Arc<ClientConfig> {
+    let chain = vec![CertificateDer::from_pem_slice(cert).unwrap()];
+    let key = PrivateKeyDer::from_pem_slice(key).unwrap();
     Arc::new(
         ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
             .with_safe_default_protocol_versions()
@@ -232,17 +255,25 @@ async fn within<F: std::future::Future>(f: F) -> F::Output {
 /// accepted count is exact. A pooled client (reqwest) can open a second socket while the first is
 /// still going back to its pool, which made these tests flaky under load.
 struct OneConnection {
-    sender: hyper::client::conn::http1::SendRequest<Full<&'static [u8]>>,
+    sender: hyper::client::conn::http1::SendRequest<Full<axum::body::Bytes>>,
 }
 
 impl OneConnection {
     async fn open(port: u16, member: &str) -> Self {
+        Self::open_with(port, client_config(member)).await
+    }
+
+    /// A connection presenting the run-time certificate of member `id`.
+    async fn open_member(port: u16, id: u64) -> Self {
+        Self::open_with(port, client_config_for(id)).await
+    }
+
+    async fn open_with(port: u16, config: Arc<ClientConfig>) -> Self {
         let tcp = within(TcpStream::connect(("127.0.0.1", port)))
             .await
             .unwrap();
         let tls = within(
-            TlsConnector::from(client_config(member))
-                .connect(ServerName::try_from("localhost").unwrap(), tcp),
+            TlsConnector::from(config).connect(ServerName::try_from("localhost").unwrap(), tcp),
         )
         .await
         .unwrap();
@@ -262,14 +293,14 @@ impl OneConnection {
         &mut self,
         method: Method,
         path: &str,
-        body: &'static str,
+        body: impl Into<axum::body::Bytes>,
     ) -> (StatusCode, String) {
         let req = Request::builder()
             .method(method)
             .uri(path)
             .header(header::HOST, "localhost")
             .header(header::AUTHORIZATION, format!("Bearer {SECRET}"))
-            .body(Full::new(body.as_bytes()))
+            .body(Full::new(body.into()))
             .unwrap();
         within(self.sender.ready()).await.unwrap();
         let resp = within(self.sender.send_request(req)).await.unwrap();
@@ -564,6 +595,12 @@ fn member_identity() -> reqwest::Identity {
     reqwest::Identity::from_pem(&[fixture("member7.key"), fixture("member7.pem")].concat()).unwrap()
 }
 
+/// The run-time certificate of member `id`, presented as this member's identity.
+fn identity_for(id: u64) -> reqwest::Identity {
+    let leaf = common::pki().member(id);
+    reqwest::Identity::from_pem(format!("{}{}", leaf.key_pem, leaf.cert_pem).as_bytes()).unwrap()
+}
+
 fn root_pem() -> Vec<u8> {
     fixture("root.pem")
 }
@@ -577,11 +614,37 @@ fn member_client() -> reqwest::Client {
         .unwrap()
 }
 
+/// As `member_client`, presenting the run-time certificate of member `id`.
+fn member_client_as(id: u64) -> reqwest::Client {
+    reqwest::Client::builder()
+        .tls_certs_only([reqwest::Certificate::from_pem(&root_pem()).unwrap()])
+        .identity(identity_for(id))
+        .build()
+        .unwrap()
+}
+
+/// Adds `id` as a learner and waits until this member admits its certificate (the membership entry
+/// has committed and been applied, which `admits` reads).
+async fn admit_learner(raft: &TalaanRaft, access: &Access, id: u64) {
+    raft.add_learner(id, member_entry(id), false).await.unwrap();
+    wait_membership_committed(raft).await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !access.admits_forward(id) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the committed learner is never admitted");
+}
+
 /// A cluster member whose peers are reached over `https` with member 7's certificate.
 async fn certified_node(data: &Path, id: u64) -> (Arc<Directory>, TalaanRaft, Cluster) {
     std::fs::create_dir_all(data).unwrap();
     let store = talaan_store_redb::RedbStore::open(&data.join("talaan.redb")).unwrap();
-    let cluster = Cluster::new(id).with_release("0.7.0", "0.7.0");
+    // A joiner has no founder list of its own, so it is given the founder (member 1).
+    let cluster = Cluster::new(id)
+        .with_release("0.7.0", "0.7.0")
+        .admit_before_membership([1]);
     let dir = Arc::new(
         Directory::new(
             Arc::new(store),
@@ -594,12 +657,9 @@ async fn certified_node(data: &Path, id: u64) -> (Arc<Directory>, TalaanRaft, Cl
         .with_consensus(cluster.consensus()),
     );
     let root = root_pem();
-    let net = HttpNetwork::with_identity(
-        String::new(),
-        Some(root.as_slice()),
-        Some(member_identity()),
-    )
-    .unwrap();
+    let net =
+        HttpNetwork::with_identity(String::new(), Some(root.as_slice()), Some(identity_for(id)))
+            .unwrap();
     let raft = cluster.start(dir.clone(), data, net).await.unwrap();
     (dir, raft, cluster)
 }
@@ -654,7 +714,7 @@ async fn two_members_replicate_over_tls_with_certificates_and_no_bearer() {
         talaan_raft::http::DEFAULT_BODY_LIMIT,
         c2.access(),
         Auth::Certificate,
-        talaan_raft::release_client_with_identity(Some(root.as_slice()), Some(member_identity()))
+        talaan_raft::release_client_with_identity(Some(root.as_slice()), Some(identity_for(2)))
             .unwrap(),
     )
     .merge(talaan_raft::forward::router_with_auth(
@@ -685,7 +745,7 @@ async fn two_members_replicate_over_tls_with_certificates_and_no_bearer() {
         ))
     };
     let supplied =
-        talaan_raft::release_client_with_identity(Some(root.as_slice()), Some(member_identity()))
+        talaan_raft::release_client_with_identity(Some(root.as_slice()), Some(identity_for(1)))
             .unwrap();
     let (addr1, _) = serve_tls(leader_app(supplied), false).await;
     // The same leader with the default client (system roots, no identity): the joiner cannot be read.
@@ -705,7 +765,8 @@ async fn two_members_replicate_over_tls_with_certificates_and_no_bearer() {
         member: https_member(addr2.port()),
         voter: true,
     };
-    let client = member_client();
+    // Member 1 (the founder) presents its certificate: the joiner admits it before it has a membership.
+    let client = member_client_as(1);
     // Control: with the default client the leader cannot read the joiner's release, so it refuses.
     let refused = client
         .post(format!(
@@ -775,12 +836,19 @@ async fn two_members_replicate_over_tls_with_certificates_and_no_bearer() {
 async fn each_mode_admits_exactly_its_credentials() {
     let tmp = tempfile::tempdir().unwrap();
     let (dir, raft, access) = single_member(tmp.path()).await;
+    // Member 7 is a learner of the committed membership, so its certificate is admitted in the
+    // certificate modes (a certificate for a non-member is refused, see the tests below).
+    admit_learner(&raft, &access, 7).await;
     let identity = PeerIdentity {
         id: 7,
         not_after: 4_000_000_000,
     };
     for auth in [Auth::Secret, Auth::Either, Auth::Certificate] {
         for (cert, bearer) in [(false, false), (false, true), (true, false), (true, true)] {
+            // The member-route check below removes member 7 (DELETE with a bearer): admit it again.
+            if !access.admits_forward(7) {
+                admit_learner(&raft, &access, 7).await;
+            }
             let app = talaan_raft::http::router_with_auth(
                 raft.clone(),
                 SECRET.into(),
@@ -873,6 +941,10 @@ async fn serve_plain(app: axum::Router, identity: Option<PeerIdentity>) -> Socke
 async fn an_expired_or_revoked_identity_is_refused_in_certificate_mode() {
     let tmp = tempfile::tempdir().unwrap();
     let (dir, raft, access) = single_member(tmp.path()).await;
+    admit_learner(&raft, &access, 7).await;
+    // The revoke below waits on the version gate, which needs member 7's release. It was polled
+    // from a live member in a real cluster; here it is recorded directly (`observe_release`).
+    access.observe_release(7, Some("0.7.0".into()));
     let app = |access: Arc<Access>| {
         talaan_raft::http::router_with_auth(
             raft.clone(),
@@ -1308,4 +1380,206 @@ async fn a_chunked_release_answer_over_the_cap_is_not_read() {
     .unwrap();
     assert_eq!(r.status(), 422);
     assert!(r.text().await.unwrap().contains("no release"));
+}
+
+/// A vote request from `leader` at `term` (a candidate's non-committed vote).
+fn vote_body(term: u64, leader: u64) -> String {
+    serde_json::to_string(&VoteRequest::<TypeConfig> {
+        vote: Vote::new(term, leader),
+        last_log_id: None,
+        leadership_transfer_from: None,
+    })
+    .unwrap()
+}
+
+/// An empty AppendEntries from `leader` at `term`.
+fn append_body(term: u64, leader: u64) -> String {
+    serde_json::to_string(&AppendEntriesRequest::<TypeConfig> {
+        vote: Vote::new_committed(term, leader),
+        prev_log_id: None,
+        entries: vec![],
+        leader_commit: None,
+    })
+    .unwrap()
+}
+
+/// Certificate mode: the body's sender must be the certificate's member. Member 7 is a learner here
+/// (committed, and unreachable so it never replicates), so the refusal below comes from the body id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_certificate_must_name_its_own_id_in_the_body() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, raft, access) = single_member(tmp.path()).await;
+    admit_learner(&raft, &access, 3).await;
+    let (addr, _) = serve_tls(raft_app(&raft, &dir, &access, Auth::Certificate), false).await;
+    let mut conn = OneConnection::open_member(addr.port(), 3).await;
+
+    // A learner's own status is served: the membership check admits it.
+    let (status, _) = conn.send(Method::GET, "/raft/status", "").await;
+    assert_eq!(status, 200, "a committed learner is admitted");
+
+    // (a) vote and prevote naming leader 1, sent by member 3.
+    for path in ["/raft/vote", "/raft/prevote"] {
+        let (status, _) = conn.send(Method::POST, path, vote_body(1000, 1)).await;
+        assert_eq!(status, 403, "{path} names candidate 1, sent by member 3");
+    }
+    // (b) append naming leader 1, sent by member 3.
+    let (status, _) = conn
+        .send(Method::POST, "/raft/append", append_body(1000, 1))
+        .await;
+    assert_eq!(status, 403, "append names leader 1, sent by member 3");
+}
+
+/// A forwarded delete by an anonymous principal, as a follower sends it (a valid body).
+const FORWARD_DELETE: &str =
+    r#"{"who":"Anonymous","op":{"Delete":{"dn":"cn=nobody,dc=example,dc=org"}}}"#;
+
+/// Forward admits only an id in the leader's latest membership: a certificate for member 2, which was
+/// never added, is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_forward_from_a_non_member_certificate_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, raft, access) = single_member(tmp.path()).await;
+    let (addr, _) = serve_tls(raft_app(&raft, &dir, &access, Auth::Certificate), false).await;
+    let mut conn = OneConnection::open_member(addr.port(), 2).await;
+    let (status, _) = conn
+        .send(Method::POST, "/raft/forward", FORWARD_DELETE)
+        .await;
+    assert_eq!(status, 403, "forward from a non-member certificate");
+}
+
+/// A node with no committed membership admits a certificate only for an id it was given: member 2 is
+/// not on its admit list, so its append is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_append_to_a_node_without_membership_refuses_a_non_admitted_id() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, raft, access) = uninitialized(tmp.path(), &[1]).await;
+    let (addr, _) = serve_tls(raft_app(&raft, &dir, &access, Auth::Certificate), false).await;
+    let mut conn = OneConnection::open_member(addr.port(), 2).await;
+    let (status, _) = conn
+        .send(Method::POST, "/raft/append", append_body(1000, 2))
+        .await;
+    assert_eq!(status, 403, "append from a non-admitted certificate");
+}
+
+/// A snapshot body whose vote is from `leader` (valid JSON; no log, no data).
+fn snapshot_body(term: u64, leader: u64) -> String {
+    #[derive(serde::Serialize)]
+    struct Body {
+        vote: VoteOf<TypeConfig>,
+        meta: SnapshotMetaOf<TypeConfig>,
+        data: String,
+    }
+    serde_json::to_string(&Body {
+        vote: Vote::new_committed(term, leader),
+        meta: SnapshotMetaOf::<TypeConfig> {
+            last_log_id: None,
+            last_membership: Default::default(),
+        },
+        data: String::new(),
+    })
+    .unwrap()
+}
+
+/// A snapshot whose sender (its vote's leader) is not the certificate's member is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_snapshot_naming_another_sender_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, raft, access) = single_member(tmp.path()).await;
+    admit_learner(&raft, &access, 3).await;
+    let (addr, _) = serve_tls(raft_app(&raft, &dir, &access, Auth::Certificate), false).await;
+    let mut conn = OneConnection::open_member(addr.port(), 3).await;
+    let (status, _) = conn
+        .send(Method::POST, "/raft/snapshot", snapshot_body(1000, 1))
+        .await;
+    assert_eq!(status, 403, "snapshot from leader 1 sent by member 3");
+}
+
+/// Either mode: a certificate for member 3 with a valid bearer, and a body that names member 1, is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn either_mode_refuses_a_body_that_names_another_member() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, raft, access) = single_member(tmp.path()).await;
+    admit_learner(&raft, &access, 3).await;
+    let (addr, _) = serve_tls(raft_app(&raft, &dir, &access, Auth::Either), false).await;
+    // OneConnection sends the cluster secret as the bearer on every request.
+    let mut conn = OneConnection::open_member(addr.port(), 3).await;
+    let (status, _) = conn
+        .send(Method::POST, "/raft/append", append_body(1000, 1))
+        .await;
+    assert_eq!(status, 403, "certificate for 3 and bearer, body names 1");
+}
+
+/// A revoked member's certificate is refused on the Raft routes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revoked_members_certificate_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, raft, access) = single_member(tmp.path()).await;
+    admit_learner(&raft, &access, 3).await;
+    // The revoke's version gate reads member 3's release; record it directly.
+    access.observe_release(3, Some("0.7.0".into()));
+    talaan_raft::revoke_member(&raft, &access, 3).await.unwrap();
+    let (addr, _) = serve_tls(raft_app(&raft, &dir, &access, Auth::Certificate), false).await;
+    let mut conn = OneConnection::open_member(addr.port(), 3).await;
+    let (status, _) = conn
+        .send(Method::POST, "/raft/append", append_body(1000, 3))
+        .await;
+    assert_eq!(status, 403, "a revoked member's certificate");
+}
+
+/// Forward from a learner just added through membership is admitted (not refused as a non-member).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forward_from_a_just_added_learner_is_admitted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, raft, access) = single_member(tmp.path()).await;
+    admit_learner(&raft, &access, 3).await;
+    let (addr, _) = serve_tls(raft_app(&raft, &dir, &access, Auth::Certificate), false).await;
+    let mut conn = OneConnection::open_member(addr.port(), 3).await;
+    let (status, _) = conn
+        .send(Method::POST, "/raft/forward", FORWARD_DELETE)
+        .await;
+    assert!(
+        status != StatusCode::FORBIDDEN && status != StatusCode::UNAUTHORIZED,
+        "a learner's forward is admitted, got {status}"
+    );
+}
+
+/// A started member that was never formed and has no committed membership, given `admit` as its
+/// founders (`Cluster::admit_before_membership`). It is uninitialized, as a joiner is before its first
+/// message from the leader.
+async fn uninitialized(tmp: &Path, admit: &[u64]) -> (Arc<Directory>, TalaanRaft, Arc<Access>) {
+    let store = talaan_store_redb::RedbStore::open(&tmp.join("talaan.redb")).unwrap();
+    let cluster = Cluster::new(5)
+        .with_release("0.7.0", "0.7.0")
+        .admit_before_membership(admit.iter().copied());
+    let dir = Arc::new(
+        Directory::new(
+            Arc::new(store),
+            vec![],
+            SUFFIX,
+            "cn=admin,dc=example,dc=org",
+            "pw",
+        )
+        .unwrap()
+        .with_consensus(cluster.consensus()),
+    );
+    let net = LocalNetwork::default();
+    let raft = cluster.start(dir.clone(), tmp, net).await.unwrap();
+    (dir, raft, cluster.access())
+}
+
+/// An uninitialized member admits a certificate only for an id it was given as a founder. Until a
+/// membership is committed it admits no other certificate peer, so a joiner refuses a non-founder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_uninitialized_member_admits_only_its_founders() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, raft, access) = uninitialized(tmp.path(), &[1]).await;
+    let (addr, _) = serve_tls(raft_app(&raft, &dir, &access, Auth::Certificate), false).await;
+    // Member 2 has a valid certificate and is not a founder: refused.
+    let mut outsider = OneConnection::open_member(addr.port(), 2).await;
+    let (status, _) = outsider.send(Method::GET, "/raft/status", "").await;
+    assert_eq!(status, 403, "a non-founder certificate is refused");
+    // Member 1 is a founder: admitted.
+    let mut founder = OneConnection::open_member(addr.port(), 1).await;
+    let (status, _) = founder.send(Method::GET, "/raft/status", "").await;
+    assert_eq!(status, 200, "a founder certificate is admitted");
 }

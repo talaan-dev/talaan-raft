@@ -81,6 +81,32 @@ pub fn peer_identity(cluster_id: &str, leaf: &CertificateDer<'_>) -> Result<Peer
     })
 }
 
+/// `sha256/<base64>` of a certificate's SubjectPublicKeyInfo: the pin form the config uses for an
+/// intermediate. `None` when the bytes are not X.509.
+pub fn spki_pin(der: &[u8]) -> Option<String> {
+    use base64::Engine;
+    use sha2::Digest;
+    let (_, cert) = X509Certificate::from_der(der).ok()?;
+    let digest = sha2::Sha256::digest(cert.public_key().raw);
+    Some(format!(
+        "sha256/{}",
+        base64::engine::general_purpose::STANDARD.encode(digest)
+    ))
+}
+
+/// Whether `issuer`'s key verifies the signature on `leaf`. Both must be X.509 (DER).
+pub(crate) fn signed_by(leaf: &[u8], issuer: &[u8]) -> bool {
+    match (
+        X509Certificate::from_der(leaf),
+        X509Certificate::from_der(issuer),
+    ) {
+        (Ok((_, leaf)), Ok((_, issuer))) => {
+            leaf.verify_signature(Some(issuer.public_key())).is_ok()
+        }
+        _ => false,
+    }
+}
+
 /// The SAN type's name, for the refusal message.
 fn san_kind(name: &GeneralName<'_>) -> &'static str {
     match name {

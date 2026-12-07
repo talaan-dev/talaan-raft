@@ -7,7 +7,7 @@ use crate::{Access, Member, TalaanRaft, TypeConfig};
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, Extension, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::post,
@@ -85,6 +85,9 @@ impl Auth {
 pub(crate) struct Gate {
     pub(crate) secret: String,
     pub(crate) auth: Auth,
+    pub(crate) access: Arc<Access>,
+    /// Forward's rule (`Access::admits_forward`) rather than the peer rule (`Access::admits`).
+    pub(crate) forward: bool,
 }
 
 /// Routes to merge into the server's HTTP listener. Snapshots and AppendEntries batches up to
@@ -137,6 +140,8 @@ pub fn router_with_auth(
     let gate = Arc::new(Gate {
         secret: secret.clone(),
         auth,
+        access: access.clone(),
+        forward: false,
     });
     let protocol = Router::new()
         .route("/raft/append", post(append).layer(big()))
@@ -177,22 +182,42 @@ pub fn router_with_auth(
 }
 
 /// Admits a request on a protocol route by the router's [`Auth`], from its headers and its
-/// certificate identity alone, before any extractor reads the body.
+/// certificate identity alone, before any extractor reads the body. In a certificate mode a verified
+/// certificate is admitted by `Access::admits` (or `Access::admits_forward` on forward). A certificate that
+/// is not admitted is refused with 403, except that `Either` also accepts the bearer.
 pub(crate) async fn require_auth(
     State(gate): State<Arc<Gate>>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let by_cert = req.extensions().get::<PeerIdentity>().is_some();
-    let ok = match gate.auth {
-        Auth::Secret => bearer_ok(&gate.secret, req.headers()),
-        Auth::Either => by_cert || bearer_ok(&gate.secret, req.headers()),
-        Auth::Certificate => by_cert,
-    };
-    if !ok {
-        return StatusCode::UNAUTHORIZED.into_response();
+    if gate.auth == Auth::Secret {
+        if !bearer_ok(&gate.secret, req.headers()) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        return next.run(req).await;
     }
-    next.run(req).await
+    let peer = req.extensions().get::<PeerIdentity>().map(|p| p.id);
+    let admitted = peer.is_some_and(|id| {
+        if gate.forward {
+            gate.access.admits_forward(id)
+        } else {
+            gate.access.admits(id)
+        }
+    });
+    if admitted {
+        return next.run(req).await;
+    }
+    if gate.auth == Auth::Either && bearer_ok(&gate.secret, req.headers()) {
+        return next.run(req).await;
+    }
+    if peer.is_some() {
+        return (
+            StatusCode::FORBIDDEN,
+            "client certificate is not a member of the cluster",
+        )
+            .into_response();
+    }
+    StatusCode::UNAUTHORIZED.into_response()
 }
 
 /// Refuses a request without the cluster secret from its headers alone, before any extractor
@@ -251,11 +276,41 @@ fn reply<T: Serialize, E: std::fmt::Display>(r: Result<T, E>) -> Response {
     }
 }
 
-async fn append(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
+/// In a certificate mode (`Either` and `Certificate`), a request with a verified member certificate
+/// must carry that member's own id as the sender of the message: the body's leader or candidate.
+/// `Secret` mode reads no certificate, so it is unchanged. Membership is checked separately.
+// The error is the Response we send anyway.
+#[allow(clippy::result_large_err)]
+fn sender_is_peer(auth: Auth, peer: Option<&PeerIdentity>, sender: u64) -> Result<(), Response> {
+    match peer {
+        Some(p) if auth != Auth::Secret && p.id != sender => Err((
+            StatusCode::FORBIDDEN,
+            format!(
+                "client certificate is member {}, but the message is from member {sender}",
+                p.id
+            ),
+        )
+            .into_response()),
+        _ => Ok(()),
+    }
+}
+
+async fn append(
+    State(s): State<Arc<Srv>>,
+    peer: Option<Extension<PeerIdentity>>,
+    body: Bytes,
+) -> Response {
     let req: AppendEntriesRequest<TypeConfig> = match parse(&body) {
         Ok(r) => r,
         Err(r) => return r,
     };
+    if let Err(r) = sender_is_peer(
+        s.auth,
+        peer.as_ref().map(|p| &p.0),
+        *req.vote.leader_id().node_id(),
+    ) {
+        return r;
+    }
     // AppendResult has no serde; its hint-free twin does, and both convert with Into.
     let _gate = s.log_gate.lock().await;
     reply(
@@ -266,11 +321,22 @@ async fn append(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
     )
 }
 
-async fn pre_vote(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
+async fn pre_vote(
+    State(s): State<Arc<Srv>>,
+    peer: Option<Extension<PeerIdentity>>,
+    body: Bytes,
+) -> Response {
     let req: VoteRequest<TypeConfig> = match parse(&body) {
         Ok(r) => r,
         Err(r) => return r,
     };
+    if let Err(r) = sender_is_peer(
+        s.auth,
+        peer.as_ref().map(|p| &p.0),
+        *req.vote.leader_id().node_id(),
+    ) {
+        return r;
+    }
     reply(s.raft.pre_vote(req).await)
 }
 
@@ -351,11 +417,22 @@ async fn set_addresses(
     membership(crate::set_addresses(&s.raft, &s.access, id, m).await)
 }
 
-async fn vote(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
+async fn vote(
+    State(s): State<Arc<Srv>>,
+    peer: Option<Extension<PeerIdentity>>,
+    body: Bytes,
+) -> Response {
     let req: VoteRequest<TypeConfig> = match parse(&body) {
         Ok(r) => r,
         Err(r) => return r,
     };
+    if let Err(r) = sender_is_peer(
+        s.auth,
+        peer.as_ref().map(|p| &p.0),
+        *req.vote.leader_id().node_id(),
+    ) {
+        return r;
+    }
     reply(s.raft.vote(req).await)
 }
 
@@ -399,7 +476,11 @@ pub(crate) static SNAPSHOT_WINDOW: std::sync::Mutex<
     Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
 > = std::sync::Mutex::new(None);
 
-async fn snapshot(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
+async fn snapshot(
+    State(s): State<Arc<Srv>>,
+    peer: Option<Extension<PeerIdentity>>,
+    body: Bytes,
+) -> Response {
     // Taken before the body is parsed, so a queued request holds its raw bytes (already buffered by
     // the Bytes extractor, up to the body limit) but not a parsed copy. Waiters are not bounded; the
     // route layer has already admitted each request, so only authenticated members can queue.
@@ -410,6 +491,13 @@ async fn snapshot(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
         Ok(b) => b,
         Err(r) => return r,
     };
+    if let Err(r) = sender_is_peer(
+        s.auth,
+        peer.as_ref().map(|p| &p.0),
+        *b.vote.leader_id().node_id(),
+    ) {
+        return r;
+    }
     // One read of RaftCore gives the vote and the committed log id together. Both are read from
     // RaftCore, not the metrics watch, which can lag behind it.
     let (current, committed) = match s
@@ -526,6 +614,134 @@ pub fn client_builder_with_identity(
     Ok(b)
 }
 
+/// [`client_builder_with_identity`] that also requires a pinned member intermediate. With `pins`
+/// empty it is exactly `client_builder_with_identity`. Otherwise the server chain must be valid to
+/// `ca_pem` (as before) and must also present, among its intermediates, a certificate whose SPKI pin
+/// is in `pins` (`sha256/<base64>`, the form `Status::accepted_member_spki` uses). A server leaf
+/// issued straight from the root has no such intermediate and is refused. `identity_pem` is the
+/// member's certificate chain followed by its key, PEM; `None` presents nothing.
+pub fn client_builder_pinned(
+    ca_pem: &[u8],
+    pins: &[String],
+    identity_pem: Option<&[u8]>,
+) -> Result<reqwest::ClientBuilder, String> {
+    use rustls::pki_types::pem::PemObject;
+    if pins.is_empty() {
+        let identity = identity_pem
+            .map(reqwest::Identity::from_pem)
+            .transpose()
+            .map_err(|e| format!("raft identity: {e}"))?;
+        return client_builder_with_identity(Some(ca_pem), identity);
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls::pki_types::CertificateDer::pem_slice_iter(ca_pem) {
+        roots
+            .add(cert.map_err(|e| format!("raft CA: {e}"))?)
+            .map_err(|e| format!("raft CA: {e}"))?;
+    }
+    if roots.is_empty() {
+        return Err("raft CA: no certificate in the PEM".into());
+    }
+    let inner = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
+        .build()
+        .map_err(|e| format!("raft CA: {e}"))?;
+    let verifier = Arc::new(PinnedVerifier {
+        inner,
+        pins: pins.to_vec(),
+    });
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| format!("raft TLS: {e}"))?
+    .dangerous()
+    .with_custom_certificate_verifier(verifier);
+    let config = match identity_pem {
+        None => builder.with_no_client_auth(),
+        Some(pem) => {
+            let chain = rustls::pki_types::CertificateDer::pem_slice_iter(pem)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("raft identity: {e}"))?;
+            let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(pem)
+                .map_err(|e| format!("raft identity: {e}"))?;
+            builder
+                .with_client_auth_cert(chain, key)
+                .map_err(|e| format!("raft identity: {e}"))?
+        }
+    };
+    let mut b = reqwest::Client::builder().tls_backend_preconfigured(config);
+    if identity_pem.is_some() {
+        // As `client_builder_with_identity`: a redirect would send this member's certificate elsewhere.
+        b = b.redirect(reqwest::redirect::Policy::none());
+    }
+    Ok(b)
+}
+
+/// The chain check through a pinned intermediate: the server's leaf must be signed by an intermediate the
+/// server presents whose SPKI pin is in `pins`.
+#[derive(Debug)]
+struct PinnedVerifier {
+    inner: Arc<rustls::client::WebPkiServerVerifier>,
+    pins: Vec<String>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for PinnedVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        // The signer is chosen by signature: a presented intermediate counts only if it is pinned and
+        // its key verifies the leaf. The chain is then checked from that intermediate alone, so a copy of
+        // a pinned certificate presented beside a leaf it did not sign cannot stand in for it.
+        for pinned in intermediates
+            .iter()
+            .filter(|c| crate::tls::spki_pin(c.as_ref()).is_some_and(|p| self.pins.contains(&p)))
+        {
+            if !crate::tls::signed_by(end_entity.as_ref(), pinned.as_ref()) {
+                continue;
+            }
+            if let Ok(verified) = self.inner.verify_server_cert(
+                end_entity,
+                std::slice::from_ref(pinned),
+                server_name,
+                ocsp,
+                now,
+            ) {
+                return Ok(verified);
+            }
+        }
+        Err(rustls::Error::General(
+            "server certificate is not signed by a pinned member intermediate".into(),
+        ))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
 impl HttpNetwork {
     /// An empty secret sends no Authorization header (for certificate-only members).
     pub fn new(secret: String) -> Self {
@@ -536,6 +752,21 @@ impl HttpNetwork {
     /// sends no Authorization header (for certificate-only members).
     pub fn with_ca(secret: String, ca_pem: Option<&[u8]>) -> Result<Self, String> {
         Self::with_identity(secret, ca_pem, None)
+    }
+
+    /// Like `with_identity`, but the server chain must also pass a pinned member intermediate (see
+    /// [`client_builder_pinned`]). `pins` empty is `with_identity`. `identity_pem` is the certificate chain
+    /// and key, PEM. An empty secret sends no Authorization header.
+    pub fn with_identity_pinned(
+        secret: String,
+        ca_pem: &[u8],
+        pins: &[String],
+        identity_pem: Option<&[u8]>,
+    ) -> Result<Self, String> {
+        let client = client_builder_pinned(ca_pem, pins, identity_pem)?
+            .build()
+            .map_err(|e| format!("raft HTTP client: {e}"))?;
+        Ok(Self { client, secret })
     }
 
     /// Like `with_ca`, presenting `identity` (this member's certificate and key) to the peers that ask for
@@ -841,6 +1072,8 @@ mod secret_tests {
                 let gate = Arc::new(Gate {
                     secret: secret.to_string(),
                     auth,
+                    access: Arc::new(Access::new(1)),
+                    forward: false,
                 });
                 axum::Router::new()
                     .route("/x", post(ok))
