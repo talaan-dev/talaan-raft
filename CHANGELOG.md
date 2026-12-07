@@ -10,8 +10,15 @@ All notable changes to this project are documented here. The format follows
 - In the certificate modes (`Either` and `Certificate`), a Raft request that carries a member certificate is
   checked against that member: the sender id in the message (the vote's candidate, the append's or snapshot's
   leader) must equal the certificate's member id. Secret mode is unchanged.
-- Outbound Raft clients can require a pinned member intermediate: `http::client_builder_pinned` checks the
-  server chain against SPKI pins as well as the CA. With no pins it behaves as `client_builder_with_identity`.
+- In the certificate modes, a member certificate is admitted only for a member: a voter or learner of the
+  committed membership. Vote, prevote, append, snapshot and status are checked; forward gets the same check.
+  Release and compaction are unchanged. A certificate that is not admitted is refused with 403.
+- A member with no committed membership yet admits only the ids it was given: `form` sets them from the
+  founders, and `Cluster::admit_before_membership(ids)` sets them for a joiner. Without it, such a member
+  admits no certificate peer (fail closed). A joiner is given the founding member ids this way.
+- Outbound Raft clients can require a pinned member intermediate: `http::client_builder_pinned` takes the CA,
+  a list of SPKI pins, and an optional identity. The pinned intermediate must have signed the server leaf.
+  With no pins it behaves as `client_builder_with_identity`.
 
 ### Added
 - **Cluster compaction in windows (0.8.0).** `Cluster::compact(before)` runs on the leader and cuts the

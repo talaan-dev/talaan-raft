@@ -613,11 +613,37 @@ fn member_client() -> reqwest::Client {
         .unwrap()
 }
 
+/// As `member_client`, presenting the run-time certificate of member `id`.
+fn member_client_as(id: u64) -> reqwest::Client {
+    reqwest::Client::builder()
+        .tls_certs_only([reqwest::Certificate::from_pem(&root_pem()).unwrap()])
+        .identity(identity_for(id))
+        .build()
+        .unwrap()
+}
+
+/// Adds `id` as a learner and waits until this member admits its certificate (the membership entry
+/// has committed and been applied, which `admits` reads).
+async fn admit_learner(raft: &TalaanRaft, access: &Access, id: u64) {
+    raft.add_learner(id, member_entry(id), false).await.unwrap();
+    wait_membership_committed(raft).await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !access.admits(id) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the committed learner is never admitted");
+}
+
 /// A cluster member whose peers are reached over `https` with member 7's certificate.
 async fn certified_node(data: &Path, id: u64) -> (Arc<Directory>, TalaanRaft, Cluster) {
     std::fs::create_dir_all(data).unwrap();
     let store = talaan_store_redb::RedbStore::open(&data.join("talaan.redb")).unwrap();
-    let cluster = Cluster::new(id).with_release("0.7.0", "0.7.0");
+    // A joiner has no founder list of its own, so it is given the founder (member 1).
+    let cluster = Cluster::new(id)
+        .with_release("0.7.0", "0.7.0")
+        .admit_before_membership([1]);
     let dir = Arc::new(
         Directory::new(
             Arc::new(store),
@@ -738,7 +764,8 @@ async fn two_members_replicate_over_tls_with_certificates_and_no_bearer() {
         member: https_member(addr2.port()),
         voter: true,
     };
-    let client = member_client();
+    // Member 1 (the founder) presents its certificate: the joiner admits it before it has a membership.
+    let client = member_client_as(1);
     // Control: with the default client the leader cannot read the joiner's release, so it refuses.
     let refused = client
         .post(format!(
@@ -808,12 +835,19 @@ async fn two_members_replicate_over_tls_with_certificates_and_no_bearer() {
 async fn each_mode_admits_exactly_its_credentials() {
     let tmp = tempfile::tempdir().unwrap();
     let (dir, raft, access) = single_member(tmp.path()).await;
+    // Member 7 is a learner of the committed membership, so its certificate is admitted in the
+    // certificate modes (a certificate for a non-member is refused, see the tests below).
+    admit_learner(&raft, &access, 7).await;
     let identity = PeerIdentity {
         id: 7,
         not_after: 4_000_000_000,
     };
     for auth in [Auth::Secret, Auth::Either, Auth::Certificate] {
         for (cert, bearer) in [(false, false), (false, true), (true, false), (true, true)] {
+            // The member-route check below removes member 7 (DELETE with a bearer): admit it again.
+            if !access.admits(7) {
+                admit_learner(&raft, &access, 7).await;
+            }
             let app = talaan_raft::http::router_with_auth(
                 raft.clone(),
                 SECRET.into(),
@@ -906,6 +940,10 @@ async fn serve_plain(app: axum::Router, identity: Option<PeerIdentity>) -> Socke
 async fn an_expired_or_revoked_identity_is_refused_in_certificate_mode() {
     let tmp = tempfile::tempdir().unwrap();
     let (dir, raft, access) = single_member(tmp.path()).await;
+    admit_learner(&raft, &access, 7).await;
+    // The revoke below waits on the version gate, which needs member 7's release. It was polled
+    // from a live member in a real cluster; here it is recorded directly (`observe_release`).
+    access.observe_release(7, Some("0.7.0".into()));
     let app = |access: Arc<Access>| {
         talaan_raft::http::router_with_auth(
             raft.clone(),
@@ -1370,8 +1408,7 @@ fn append_body(term: u64, leader: u64) -> String {
 async fn a_certificate_must_name_its_own_id_in_the_body() {
     let tmp = tempfile::tempdir().unwrap();
     let (dir, raft, access) = single_member(tmp.path()).await;
-    raft.add_learner(3, member_entry(3), false).await.unwrap();
-    wait_membership_committed(&raft).await;
+    admit_learner(&raft, &access, 3).await;
     let (addr, _) = serve_tls(raft_app(&raft, &dir, &access, Auth::Certificate), false).await;
     let mut conn = OneConnection::open_member(addr.port(), 3).await;
 
@@ -1389,4 +1426,62 @@ async fn a_certificate_must_name_its_own_id_in_the_body() {
         .send(Method::POST, "/raft/append", append_body(1000, 1))
         .await;
     assert_eq!(status, 403, "append names leader 1, sent by member 3");
+}
+
+/// Certificate mode: a valid certificate for an id that was never a member is refused on the Raft
+/// routes, even when the body names that id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_certificate_for_a_non_member_is_refused_on_raft_routes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, raft, access) = single_member(tmp.path()).await;
+    // Member 2 holds a valid certificate but was never added.
+    let (addr, _) = serve_tls(raft_app(&raft, &dir, &access, Auth::Certificate), false).await;
+    let mut conn = OneConnection::open_member(addr.port(), 2).await;
+    let (status, _) = conn
+        .send(Method::POST, "/raft/append", append_body(1000, 2))
+        .await;
+    assert_eq!(status, 403, "append from a non-member certificate");
+    let (status, _) = conn.send(Method::POST, "/raft/forward", "{}").await;
+    assert_eq!(status, 403, "forward from a non-member certificate");
+}
+
+/// A started member that was never formed and has no committed membership, given `admit` as its
+/// founders (`Cluster::admit_before_membership`). It is uninitialized, as a joiner is before its first
+/// message from the leader.
+async fn uninitialized(tmp: &Path, admit: &[u64]) -> (Arc<Directory>, TalaanRaft, Arc<Access>) {
+    let store = talaan_store_redb::RedbStore::open(&tmp.join("talaan.redb")).unwrap();
+    let cluster = Cluster::new(5)
+        .with_release("0.7.0", "0.7.0")
+        .admit_before_membership(admit.iter().copied());
+    let dir = Arc::new(
+        Directory::new(
+            Arc::new(store),
+            vec![],
+            SUFFIX,
+            "cn=admin,dc=example,dc=org",
+            "pw",
+        )
+        .unwrap()
+        .with_consensus(cluster.consensus()),
+    );
+    let net = LocalNetwork::default();
+    let raft = cluster.start(dir.clone(), tmp, net).await.unwrap();
+    (dir, raft, cluster.access())
+}
+
+/// An uninitialized member admits a certificate only for an id it was given as a founder. Until a
+/// membership is committed it admits no other certificate peer, so a joiner refuses a non-founder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_uninitialized_member_admits_only_its_founders() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, raft, access) = uninitialized(tmp.path(), &[1]).await;
+    let (addr, _) = serve_tls(raft_app(&raft, &dir, &access, Auth::Certificate), false).await;
+    // Member 2 has a valid certificate and is not a founder: refused.
+    let mut outsider = OneConnection::open_member(addr.port(), 2).await;
+    let (status, _) = outsider.send(Method::GET, "/raft/status", "").await;
+    assert_eq!(status, 403, "a non-founder certificate is refused");
+    // Member 1 is a founder: admitted.
+    let mut founder = OneConnection::open_member(addr.port(), 1).await;
+    let (status, _) = founder.send(Method::GET, "/raft/status", "").await;
+    assert_eq!(status, 200, "a founder certificate is admitted");
 }

@@ -85,6 +85,8 @@ impl Auth {
 pub(crate) struct Gate {
     pub(crate) secret: String,
     pub(crate) auth: Auth,
+    /// Decides which certificate peers are members (`Access::admits`).
+    pub(crate) access: Arc<Access>,
 }
 
 /// Routes to merge into the server's HTTP listener. Snapshots and AppendEntries batches up to
@@ -137,6 +139,7 @@ pub fn router_with_auth(
     let gate = Arc::new(Gate {
         secret: secret.clone(),
         auth,
+        access: access.clone(),
     });
     let protocol = Router::new()
         .route("/raft/append", post(append).layer(big()))
@@ -177,22 +180,36 @@ pub fn router_with_auth(
 }
 
 /// Admits a request on a protocol route by the router's [`Auth`], from its headers and its
-/// certificate identity alone, before any extractor reads the body.
+/// certificate identity alone, before any extractor reads the body. In a certificate mode a verified
+/// certificate admits only a member (`Access::admits`): a voter or learner of the committed membership,
+/// or, before any membership is committed, an id the member was given (see `Cluster::admit_before_membership`).
+/// A certificate that is not admitted is refused with 403, except that `Either` also accepts the bearer.
 pub(crate) async fn require_auth(
     State(gate): State<Arc<Gate>>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let by_cert = req.extensions().get::<PeerIdentity>().is_some();
-    let ok = match gate.auth {
-        Auth::Secret => bearer_ok(&gate.secret, req.headers()),
-        Auth::Either => by_cert || bearer_ok(&gate.secret, req.headers()),
-        Auth::Certificate => by_cert,
-    };
-    if !ok {
-        return StatusCode::UNAUTHORIZED.into_response();
+    if gate.auth == Auth::Secret {
+        if !bearer_ok(&gate.secret, req.headers()) {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        return next.run(req).await;
     }
-    next.run(req).await
+    let peer = req.extensions().get::<PeerIdentity>().map(|p| p.id);
+    if peer.is_some_and(|id| gate.access.admits(id)) {
+        return next.run(req).await;
+    }
+    if gate.auth == Auth::Either && bearer_ok(&gate.secret, req.headers()) {
+        return next.run(req).await;
+    }
+    if peer.is_some() {
+        return (
+            StatusCode::FORBIDDEN,
+            "client certificate is not a member of the cluster",
+        )
+            .into_response();
+    }
+    StatusCode::UNAUTHORIZED.into_response()
 }
 
 /// Refuses a request without the cluster secret from its headers alone, before any extractor
@@ -1032,6 +1049,7 @@ mod secret_tests {
                 let gate = Arc::new(Gate {
                     secret: secret.to_string(),
                     auth,
+                    access: Arc::new(Access::new(1)),
                 });
                 axum::Router::new()
                     .route("/x", post(ok))

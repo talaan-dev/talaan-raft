@@ -12,7 +12,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use openraft::alias::{SnapshotOf, VoteOf};
+use openraft::alias::{SnapshotOf, StoredMembershipOf, VoteOf};
 use openraft::errors::{RPCError, ReplicationClosed, StreamingError, Unreachable};
 use openraft::network::{Backoff, RPCOption, v2::RaftNetworkV2};
 use openraft::raft::{
@@ -50,6 +50,12 @@ pub struct Access {
     scan: OnceLock<Arc<dyn crate::Compactor>>,
     /// Set in certificate mode: member raft URLs must be https.
     https_only: AtomicBool,
+    /// The voters and learners of the committed membership; `None` until one is committed (an
+    /// uninitialized member). Written where a membership entry applies, a snapshot installs, or the
+    /// store opens.
+    committed: RwLock<Option<BTreeSet<u64>>>,
+    /// The ids a certificate may name before a membership is committed (see `Cluster::admit_before_membership`).
+    admit: RwLock<BTreeSet<u64>>,
 }
 
 struct Release {
@@ -69,6 +75,32 @@ impl Access {
             seen_compacts: Mutex::new(BTreeMap::new()),
             https_only: AtomicBool::new(false),
             scan: OnceLock::new(),
+            committed: RwLock::new(None),
+            admit: RwLock::new(BTreeSet::new()),
+        }
+    }
+
+    /// The ids a certificate may name before this member has a committed membership.
+    pub(crate) fn set_admit(&self, ids: impl IntoIterator<Item = u64>) {
+        *self.admit.write().unwrap() = ids.into_iter().collect();
+    }
+
+    /// Record the committed membership. A membership with no log id is none (an uninitialized member).
+    pub(crate) fn set_committed(&self, m: &StoredMembershipOf<TypeConfig>) {
+        let set = m
+            .log_id()
+            .is_some()
+            .then(|| m.membership().nodes().map(|(id, _)| *id).collect());
+        *self.committed.write().unwrap() = set;
+    }
+
+    /// Whether a certificate that names member `id` may take part in Raft (the certificate modes). Once a
+    /// membership is committed, only its voters and learners. Before that, only an id in the admit list:
+    /// an uninitialized member admits no certificate peer it was not given.
+    pub fn admits(&self, id: u64) -> bool {
+        match &*self.committed.read().unwrap() {
+            Some(set) => set.contains(&id),
+            None => self.admit.read().unwrap().contains(&id),
         }
     }
 

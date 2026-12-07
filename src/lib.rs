@@ -293,6 +293,16 @@ impl Cluster {
         Ok(raft)
     }
 
+    /// The ids this member admits in certificate mode before it has a committed membership. A joiner has
+    /// no founder list of its own, so the binary gives it one here: the founding member ids. Without it,
+    /// an uninitialized member admits no certificate peer (fail closed), so its first messages from the
+    /// leader are refused. `form` sets it from the founders. Once a membership is committed, only its
+    /// voters and learners are admitted.
+    pub fn admit_before_membership(self, ids: impl IntoIterator<Item = u64>) -> Self {
+        self.shared.access.set_admit(ids);
+        self
+    }
+
     /// Form the cluster from a fixed member list, as in a StatefulSet. Call it on every member
     /// with the same list at every start: once the cluster exists it does nothing.
     pub async fn form(&self, members: BTreeMap<u64, Member>) -> Result<(), String> {
@@ -303,6 +313,8 @@ impl Cluster {
                 self.shared.id
             ));
         }
+        // The founders are the ids an uninitialized member admits in certificate mode.
+        self.shared.access.set_admit(members.keys().copied());
         let initialized = || async { raft.is_initialized().await.map_err(|e| e.to_string()) };
         if initialized().await? {
             return Ok(());

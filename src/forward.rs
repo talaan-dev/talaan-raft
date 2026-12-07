@@ -208,7 +208,11 @@ pub fn router_with_auth(
     if auth != crate::http::Auth::Secret {
         access.require_https();
     }
-    let gate = Arc::new(crate::http::Gate { secret, auth });
+    let gate = Arc::new(crate::http::Gate {
+        secret,
+        auth,
+        access: access.clone(),
+    });
     Router::new()
         .route("/raft/forward", post(handle))
         .route_layer(axum::middleware::from_fn_with_state(
