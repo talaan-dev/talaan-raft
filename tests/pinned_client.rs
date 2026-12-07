@@ -149,6 +149,17 @@ async fn a_pinned_chain_is_refused_for_a_host_name_it_does_not_name() {
         .timeout(Duration::from_secs(10))
         .build()
         .unwrap();
+    // Control: the same client and chain are accepted under the leaf's own name, so the refusal below
+    // comes from the name check and not from the chain or the pin.
+    assert!(
+        client
+            .get(format!("https://localhost:{port}/"))
+            .send()
+            .await
+            .map(|r| r.status().is_success())
+            .unwrap_or(false),
+        "the pinned chain must be accepted for localhost"
+    );
     assert!(
         client
             .get(format!("https://127.0.0.1:{port}/"))

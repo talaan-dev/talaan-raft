@@ -52,7 +52,6 @@ impl HttpForwarder {
         Self::with_identity(cluster, secret, ca_pem, None)
     }
 
-    /// Like `new`, presenting `identity` (this member's certificate and key) to the leader when it asks.
     /// Like `with_identity`, but the leader's chain must also pass a pinned member intermediate (see
     /// `http::client_builder_pinned`). `pins` empty is `with_identity`. `identity_pem` is the certificate chain
     /// and key, PEM. An empty secret sends no Authorization header.
@@ -75,6 +74,7 @@ impl HttpForwarder {
         })
     }
 
+    /// Like `new`, presenting `identity` (this member's certificate and key) to the leader when it asks.
     /// An empty secret sends no Authorization header (for certificate-only members).
     pub fn with_identity(
         cluster: Cluster,
