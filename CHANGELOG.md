@@ -6,6 +6,11 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- In the certificate modes (`Either` and `Certificate`), a Raft request that carries a member certificate is
+  checked against that member: the sender id in the message (the vote's candidate, the append's or snapshot's
+  leader) must equal the certificate's member id. Secret mode is unchanged.
+
 ### Added
 - **Cluster compaction in windows (0.8.0).** `Cluster::compact(before)` runs on the leader and cuts the
   directory's history one window at a time: each window is one log entry, `{"compact":{"before":N}}`

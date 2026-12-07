@@ -11,6 +11,8 @@ use http_body_util::{BodyExt, Full};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use hyper_util::service::TowerToHyperService;
+use openraft::Vote;
+use openraft::raft::{AppendEntriesRequest, VoteRequest};
 use openraft::rt::WatchReceiver;
 use rustls::client::ClientConfig;
 use rustls::crypto::aws_lc_rs;
@@ -26,6 +28,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use talaan_core::Directory;
+use talaan_raft::TypeConfig;
+mod common;
+
 use talaan_raft::tls::{self, PeerIdentity};
 use talaan_raft::{Access, Cluster, Member, MemberError, TalaanRaft, local::LocalNetwork};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -45,10 +50,14 @@ fn fixture(name: &str) -> Vec<u8> {
     .unwrap()
 }
 
+/// The fixture root, and the run-time root that issues the per-member leaves (`common::pki`).
 fn roots() -> Arc<RootCertStore> {
     let mut roots = RootCertStore::empty();
     roots
         .add(CertificateDer::from_pem_slice(&fixture("root.pem")).unwrap())
+        .unwrap();
+    roots
+        .add(CertificateDer::from_pem_slice(common::pki().root_pem.as_bytes()).unwrap())
         .unwrap();
     Arc::new(roots)
 }
@@ -82,8 +91,21 @@ fn raft_listener_config() -> ServerConfig {
 
 /// A client that presents the given member's certificate and trusts the test root.
 fn client_config(member: &str) -> Arc<ClientConfig> {
-    let chain = vec![CertificateDer::from_pem_slice(&fixture(&format!("{member}.pem"))).unwrap()];
-    let key = PrivateKeyDer::from_pem_slice(&fixture(&format!("{member}.key"))).unwrap();
+    client_config_pem(
+        &fixture(&format!("{member}.pem")),
+        &fixture(&format!("{member}.key")),
+    )
+}
+
+/// A client that presents the run-time leaf of member `id` and trusts the test roots.
+fn client_config_for(id: u64) -> Arc<ClientConfig> {
+    let leaf = common::pki().member(id);
+    client_config_pem(leaf.cert_pem.as_bytes(), leaf.key_pem.as_bytes())
+}
+
+fn client_config_pem(cert: &[u8], key: &[u8]) -> Arc<ClientConfig> {
+    let chain = vec![CertificateDer::from_pem_slice(cert).unwrap()];
+    let key = PrivateKeyDer::from_pem_slice(key).unwrap();
     Arc::new(
         ClientConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
             .with_safe_default_protocol_versions()
@@ -232,17 +254,25 @@ async fn within<F: std::future::Future>(f: F) -> F::Output {
 /// accepted count is exact. A pooled client (reqwest) can open a second socket while the first is
 /// still going back to its pool, which made these tests flaky under load.
 struct OneConnection {
-    sender: hyper::client::conn::http1::SendRequest<Full<&'static [u8]>>,
+    sender: hyper::client::conn::http1::SendRequest<Full<axum::body::Bytes>>,
 }
 
 impl OneConnection {
     async fn open(port: u16, member: &str) -> Self {
+        Self::open_with(port, client_config(member)).await
+    }
+
+    /// A connection presenting the run-time certificate of member `id`.
+    async fn open_member(port: u16, id: u64) -> Self {
+        Self::open_with(port, client_config_for(id)).await
+    }
+
+    async fn open_with(port: u16, config: Arc<ClientConfig>) -> Self {
         let tcp = within(TcpStream::connect(("127.0.0.1", port)))
             .await
             .unwrap();
         let tls = within(
-            TlsConnector::from(client_config(member))
-                .connect(ServerName::try_from("localhost").unwrap(), tcp),
+            TlsConnector::from(config).connect(ServerName::try_from("localhost").unwrap(), tcp),
         )
         .await
         .unwrap();
@@ -262,14 +292,14 @@ impl OneConnection {
         &mut self,
         method: Method,
         path: &str,
-        body: &'static str,
+        body: impl Into<axum::body::Bytes>,
     ) -> (StatusCode, String) {
         let req = Request::builder()
             .method(method)
             .uri(path)
             .header(header::HOST, "localhost")
             .header(header::AUTHORIZATION, format!("Bearer {SECRET}"))
-            .body(Full::new(body.as_bytes()))
+            .body(Full::new(body.into()))
             .unwrap();
         within(self.sender.ready()).await.unwrap();
         let resp = within(self.sender.send_request(req)).await.unwrap();
@@ -564,6 +594,12 @@ fn member_identity() -> reqwest::Identity {
     reqwest::Identity::from_pem(&[fixture("member7.key"), fixture("member7.pem")].concat()).unwrap()
 }
 
+/// The run-time certificate of member `id`, presented as this member's identity.
+fn identity_for(id: u64) -> reqwest::Identity {
+    let leaf = common::pki().member(id);
+    reqwest::Identity::from_pem(format!("{}{}", leaf.key_pem, leaf.cert_pem).as_bytes()).unwrap()
+}
+
 fn root_pem() -> Vec<u8> {
     fixture("root.pem")
 }
@@ -594,12 +630,9 @@ async fn certified_node(data: &Path, id: u64) -> (Arc<Directory>, TalaanRaft, Cl
         .with_consensus(cluster.consensus()),
     );
     let root = root_pem();
-    let net = HttpNetwork::with_identity(
-        String::new(),
-        Some(root.as_slice()),
-        Some(member_identity()),
-    )
-    .unwrap();
+    let net =
+        HttpNetwork::with_identity(String::new(), Some(root.as_slice()), Some(identity_for(id)))
+            .unwrap();
     let raft = cluster.start(dir.clone(), data, net).await.unwrap();
     (dir, raft, cluster)
 }
@@ -654,7 +687,7 @@ async fn two_members_replicate_over_tls_with_certificates_and_no_bearer() {
         talaan_raft::http::DEFAULT_BODY_LIMIT,
         c2.access(),
         Auth::Certificate,
-        talaan_raft::release_client_with_identity(Some(root.as_slice()), Some(member_identity()))
+        talaan_raft::release_client_with_identity(Some(root.as_slice()), Some(identity_for(2)))
             .unwrap(),
     )
     .merge(talaan_raft::forward::router_with_auth(
@@ -685,7 +718,7 @@ async fn two_members_replicate_over_tls_with_certificates_and_no_bearer() {
         ))
     };
     let supplied =
-        talaan_raft::release_client_with_identity(Some(root.as_slice()), Some(member_identity()))
+        talaan_raft::release_client_with_identity(Some(root.as_slice()), Some(identity_for(1)))
             .unwrap();
     let (addr1, _) = serve_tls(leader_app(supplied), false).await;
     // The same leader with the default client (system roots, no identity): the joiner cannot be read.
@@ -1308,4 +1341,52 @@ async fn a_chunked_release_answer_over_the_cap_is_not_read() {
     .unwrap();
     assert_eq!(r.status(), 422);
     assert!(r.text().await.unwrap().contains("no release"));
+}
+
+/// A vote request from `leader` at `term` (a candidate's non-committed vote).
+fn vote_body(term: u64, leader: u64) -> String {
+    serde_json::to_string(&VoteRequest::<TypeConfig> {
+        vote: Vote::new(term, leader),
+        last_log_id: None,
+        leadership_transfer_from: None,
+    })
+    .unwrap()
+}
+
+/// An empty AppendEntries from `leader` at `term`.
+fn append_body(term: u64, leader: u64) -> String {
+    serde_json::to_string(&AppendEntriesRequest::<TypeConfig> {
+        vote: Vote::new_committed(term, leader),
+        prev_log_id: None,
+        entries: vec![],
+        leader_commit: None,
+    })
+    .unwrap()
+}
+
+/// Certificate mode: the body's sender must be the certificate's member. Member 7 is a learner here
+/// (committed, and unreachable so it never replicates), so the refusal below comes from the body id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_certificate_must_name_its_own_id_in_the_body() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, raft, access) = single_member(tmp.path()).await;
+    raft.add_learner(3, member_entry(3), false).await.unwrap();
+    wait_membership_committed(&raft).await;
+    let (addr, _) = serve_tls(raft_app(&raft, &dir, &access, Auth::Certificate), false).await;
+    let mut conn = OneConnection::open_member(addr.port(), 3).await;
+
+    // A learner's own status is served: the membership check admits it.
+    let (status, _) = conn.send(Method::GET, "/raft/status", "").await;
+    assert_eq!(status, 200, "a committed learner is admitted");
+
+    // (a) vote and prevote naming leader 1, sent by member 3.
+    for path in ["/raft/vote", "/raft/prevote"] {
+        let (status, _) = conn.send(Method::POST, path, vote_body(1000, 1)).await;
+        assert_eq!(status, 403, "{path} names candidate 1, sent by member 3");
+    }
+    // (b) append naming leader 1, sent by member 3.
+    let (status, _) = conn
+        .send(Method::POST, "/raft/append", append_body(1000, 1))
+        .await;
+    assert_eq!(status, 403, "append names leader 1, sent by member 3");
 }

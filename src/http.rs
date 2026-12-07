@@ -7,7 +7,7 @@ use crate::{Access, Member, TalaanRaft, TypeConfig};
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{DefaultBodyLimit, State},
+    extract::{DefaultBodyLimit, Extension, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::post,
@@ -251,11 +251,41 @@ fn reply<T: Serialize, E: std::fmt::Display>(r: Result<T, E>) -> Response {
     }
 }
 
-async fn append(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
+/// In a certificate mode (`Either` and `Certificate`), a request with a verified member certificate
+/// must carry that member's own id as the sender of the message: the body's leader or candidate.
+/// `Secret` mode reads no certificate, so it is unchanged. Membership is checked separately.
+// The error is the Response we send anyway.
+#[allow(clippy::result_large_err)]
+fn sender_is_peer(auth: Auth, peer: Option<&PeerIdentity>, sender: u64) -> Result<(), Response> {
+    match peer {
+        Some(p) if auth != Auth::Secret && p.id != sender => Err((
+            StatusCode::FORBIDDEN,
+            format!(
+                "client certificate is member {}, but the message is from member {sender}",
+                p.id
+            ),
+        )
+            .into_response()),
+        _ => Ok(()),
+    }
+}
+
+async fn append(
+    State(s): State<Arc<Srv>>,
+    peer: Option<Extension<PeerIdentity>>,
+    body: Bytes,
+) -> Response {
     let req: AppendEntriesRequest<TypeConfig> = match parse(&body) {
         Ok(r) => r,
         Err(r) => return r,
     };
+    if let Err(r) = sender_is_peer(
+        s.auth,
+        peer.as_ref().map(|p| &p.0),
+        *req.vote.leader_id().node_id(),
+    ) {
+        return r;
+    }
     // AppendResult has no serde; its hint-free twin does, and both convert with Into.
     let _gate = s.log_gate.lock().await;
     reply(
@@ -266,11 +296,22 @@ async fn append(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
     )
 }
 
-async fn pre_vote(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
+async fn pre_vote(
+    State(s): State<Arc<Srv>>,
+    peer: Option<Extension<PeerIdentity>>,
+    body: Bytes,
+) -> Response {
     let req: VoteRequest<TypeConfig> = match parse(&body) {
         Ok(r) => r,
         Err(r) => return r,
     };
+    if let Err(r) = sender_is_peer(
+        s.auth,
+        peer.as_ref().map(|p| &p.0),
+        *req.vote.leader_id().node_id(),
+    ) {
+        return r;
+    }
     reply(s.raft.pre_vote(req).await)
 }
 
@@ -351,11 +392,22 @@ async fn set_addresses(
     membership(crate::set_addresses(&s.raft, &s.access, id, m).await)
 }
 
-async fn vote(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
+async fn vote(
+    State(s): State<Arc<Srv>>,
+    peer: Option<Extension<PeerIdentity>>,
+    body: Bytes,
+) -> Response {
     let req: VoteRequest<TypeConfig> = match parse(&body) {
         Ok(r) => r,
         Err(r) => return r,
     };
+    if let Err(r) = sender_is_peer(
+        s.auth,
+        peer.as_ref().map(|p| &p.0),
+        *req.vote.leader_id().node_id(),
+    ) {
+        return r;
+    }
     reply(s.raft.vote(req).await)
 }
 
@@ -399,7 +451,11 @@ pub(crate) static SNAPSHOT_WINDOW: std::sync::Mutex<
     Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
 > = std::sync::Mutex::new(None);
 
-async fn snapshot(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
+async fn snapshot(
+    State(s): State<Arc<Srv>>,
+    peer: Option<Extension<PeerIdentity>>,
+    body: Bytes,
+) -> Response {
     // Taken before the body is parsed, so a queued request holds its raw bytes (already buffered by
     // the Bytes extractor, up to the body limit) but not a parsed copy. Waiters are not bounded; the
     // route layer has already admitted each request, so only authenticated members can queue.
@@ -410,6 +466,13 @@ async fn snapshot(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
         Ok(b) => b,
         Err(r) => return r,
     };
+    if let Err(r) = sender_is_peer(
+        s.auth,
+        peer.as_ref().map(|p| &p.0),
+        *b.vote.leader_id().node_id(),
+    ) {
+        return r;
+    }
     // One read of RaftCore gives the vote and the committed log id together. Both are read from
     // RaftCore, not the metrics watch, which can lag behind it.
     let (current, committed) = match s
