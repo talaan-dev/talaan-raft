@@ -10,6 +10,8 @@ All notable changes to this project are documented here. The format follows
 - In the certificate modes (`Either` and `Certificate`), a Raft request that carries a member certificate is
   checked against that member: the sender id in the message (the vote's candidate, the append's or snapshot's
   leader) must equal the certificate's member id. Secret mode is unchanged.
+- Outbound Raft clients can require a pinned member intermediate: `http::client_builder_pinned` checks the
+  server chain against SPKI pins as well as the CA. With no pins it behaves as `client_builder_with_identity`.
 
 ### Added
 - **Cluster compaction in windows (0.8.0).** `Cluster::compact(before)` runs on the leader and cuts the

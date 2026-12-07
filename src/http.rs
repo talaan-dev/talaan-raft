@@ -589,6 +589,124 @@ pub fn client_builder_with_identity(
     Ok(b)
 }
 
+/// [`client_builder_with_identity`] that also requires a pinned member intermediate. With `pins`
+/// empty it is exactly `client_builder_with_identity`. Otherwise the server chain must be valid to
+/// `ca_pem` (as before) and must also present, among its intermediates, a certificate whose SPKI pin
+/// is in `pins` (`sha256/<base64>`, the form `Status::accepted_member_spki` uses). A server leaf
+/// issued straight from the root has no such intermediate and is refused. `identity_pem` is the
+/// member's certificate chain followed by its key, PEM; `None` presents nothing.
+pub fn client_builder_pinned(
+    ca_pem: &[u8],
+    pins: &[String],
+    identity_pem: Option<&[u8]>,
+) -> Result<reqwest::ClientBuilder, String> {
+    use rustls::pki_types::pem::PemObject;
+    if pins.is_empty() {
+        let identity = identity_pem
+            .map(reqwest::Identity::from_pem)
+            .transpose()
+            .map_err(|e| format!("raft identity: {e}"))?;
+        return client_builder_with_identity(Some(ca_pem), identity);
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls::pki_types::CertificateDer::pem_slice_iter(ca_pem) {
+        roots
+            .add(cert.map_err(|e| format!("raft CA: {e}"))?)
+            .map_err(|e| format!("raft CA: {e}"))?;
+    }
+    if roots.is_empty() {
+        return Err("raft CA: no certificate in the PEM".into());
+    }
+    let inner = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots))
+        .build()
+        .map_err(|e| format!("raft CA: {e}"))?;
+    let verifier = Arc::new(PinnedVerifier {
+        inner,
+        pins: pins.to_vec(),
+    });
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| format!("raft TLS: {e}"))?
+    .dangerous()
+    .with_custom_certificate_verifier(verifier);
+    let config = match identity_pem {
+        None => builder.with_no_client_auth(),
+        Some(pem) => {
+            let chain = rustls::pki_types::CertificateDer::pem_slice_iter(pem)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("raft identity: {e}"))?;
+            let key = rustls::pki_types::PrivateKeyDer::from_pem_slice(pem)
+                .map_err(|e| format!("raft identity: {e}"))?;
+            builder
+                .with_client_auth_cert(chain, key)
+                .map_err(|e| format!("raft identity: {e}"))?
+        }
+    };
+    let mut b = reqwest::Client::builder().tls_backend_preconfigured(config);
+    if identity_pem.is_some() {
+        // As `client_builder_with_identity`: a redirect would send this member's certificate elsewhere.
+        b = b.redirect(reqwest::redirect::Policy::none());
+    }
+    Ok(b)
+}
+
+/// The standard chain check, then the pin: some intermediate the server presents must have an SPKI
+/// pin in `pins`.
+#[derive(Debug)]
+struct PinnedVerifier {
+    inner: Arc<rustls::client::WebPkiServerVerifier>,
+    pins: Vec<String>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for PinnedVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        let verified =
+            self.inner
+                .verify_server_cert(end_entity, intermediates, server_name, ocsp, now)?;
+        let pinned = intermediates
+            .iter()
+            .any(|c| crate::tls::spki_pin(c.as_ref()).is_some_and(|p| self.pins.contains(&p)));
+        if pinned {
+            Ok(verified)
+        } else {
+            Err(rustls::Error::General(
+                "server certificate chain has no pinned member intermediate".into(),
+            ))
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.inner.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.inner.supported_verify_schemes()
+    }
+}
+
 impl HttpNetwork {
     /// An empty secret sends no Authorization header (for certificate-only members).
     pub fn new(secret: String) -> Self {
