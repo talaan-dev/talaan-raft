@@ -290,6 +290,7 @@ impl Cluster {
             .raft
             .set(raft.clone())
             .map_err(|_| "cluster already started".to_string())?;
+        self.shared.access.set_raft(raft.clone());
         Ok(raft)
     }
 

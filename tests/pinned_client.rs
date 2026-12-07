@@ -5,6 +5,10 @@
 mod common;
 
 use common::pki;
+use openraft::Vote;
+use openraft::errors::RPCError;
+use openraft::network::{RPCOption, RaftNetworkFactory, v2::RaftNetworkV2};
+use openraft::raft::VoteRequest;
 use rustls::ServerConfig;
 use rustls::crypto::aws_lc_rs;
 use rustls::pki_types::pem::PemObject;
@@ -132,4 +136,73 @@ async fn a_wrong_pin_refuses_the_pinned_chain() {
     let builder =
         talaan_raft::http::client_builder_pinned(pki.root_pem.as_bytes(), &pins, None).unwrap();
     assert!(!fetches(builder, port).await);
+}
+
+#[tokio::test]
+async fn a_pinned_chain_is_refused_for_a_host_name_it_does_not_name() {
+    // The leaf names localhost only; the URL names the address, which the leaf does not cover.
+    let pki = pki();
+    let port = serve(&pki.pinned_server).await;
+    let pins = [pki.intermediate_pin.clone()];
+    let client = talaan_raft::http::client_builder_pinned(pki.root_pem.as_bytes(), &pins, None)
+        .unwrap()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    assert!(
+        client
+            .get(format!("https://127.0.0.1:{port}/"))
+            .send()
+            .await
+            .is_err(),
+        "a leaf for localhost must not be accepted for 127.0.0.1"
+    );
+}
+
+#[tokio::test]
+async fn a_pinned_raft_network_refuses_a_root_issued_leaf() {
+    let pki = pki();
+    let port = serve(&pki.direct_server).await;
+    let member = talaan_raft::Member {
+        raft_url: format!("https://localhost:{port}"),
+        ldap_url: String::new(),
+        api_url: String::new(),
+    };
+    let rpc = VoteRequest::<talaan_raft::TypeConfig> {
+        vote: Vote::new(1, 1),
+        last_log_id: None,
+        leadership_transfer_from: None,
+    };
+    let option = || RPCOption::new(Duration::from_secs(5));
+
+    let pins = [pki.intermediate_pin.clone()];
+    let mut pinned = talaan_raft::http::HttpNetwork::with_identity_pinned(
+        String::new(),
+        pki.root_pem.as_bytes(),
+        &pins,
+        None,
+    )
+    .unwrap();
+    let mut client = pinned.new_client(2, &member).await;
+    let err = client.vote(rpc.clone(), option()).await.unwrap_err();
+    assert!(
+        matches!(err, RPCError::Unreachable(_)),
+        "the pinned network must refuse the handshake: {err:?}"
+    );
+
+    // Control: with no pins the same leaf is accepted at the TLS layer. The server's body is not a
+    // vote, so the error is a decode (network) error, not a refused connection.
+    let mut open = talaan_raft::http::HttpNetwork::with_identity_pinned(
+        String::new(),
+        pki.root_pem.as_bytes(),
+        &[],
+        None,
+    )
+    .unwrap();
+    let mut client = open.new_client(2, &member).await;
+    let err = client.vote(rpc, option()).await.unwrap_err();
+    assert!(
+        matches!(err, RPCError::Network(_)),
+        "with no pins the handshake succeeds: {err:?}"
+    );
 }

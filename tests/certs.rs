@@ -12,6 +12,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto;
 use hyper_util::service::TowerToHyperService;
 use openraft::Vote;
+use openraft::alias::{SnapshotMetaOf, VoteOf};
 use openraft::raft::{AppendEntriesRequest, VoteRequest};
 use openraft::rt::WatchReceiver;
 use rustls::client::ClientConfig;
@@ -628,7 +629,7 @@ async fn admit_learner(raft: &TalaanRaft, access: &Access, id: u64) {
     raft.add_learner(id, member_entry(id), false).await.unwrap();
     wait_membership_committed(raft).await;
     tokio::time::timeout(Duration::from_secs(20), async {
-        while !access.admits(id) {
+        while !access.admits_forward(id) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -845,7 +846,7 @@ async fn each_mode_admits_exactly_its_credentials() {
     for auth in [Auth::Secret, Auth::Either, Auth::Certificate] {
         for (cert, bearer) in [(false, false), (false, true), (true, false), (true, true)] {
             // The member-route check below removes member 7 (DELETE with a bearer): admit it again.
-            if !access.admits(7) {
+            if !access.admits_forward(7) {
                 admit_learner(&raft, &access, 7).await;
             }
             let app = talaan_raft::http::router_with_auth(
@@ -1428,21 +1429,118 @@ async fn a_certificate_must_name_its_own_id_in_the_body() {
     assert_eq!(status, 403, "append names leader 1, sent by member 3");
 }
 
-/// Certificate mode: a valid certificate for an id that was never a member is refused on the Raft
-/// routes, even when the body names that id.
+/// A forwarded delete by an anonymous principal, as a follower sends it (a valid body).
+const FORWARD_DELETE: &str =
+    r#"{"who":"Anonymous","op":{"Delete":{"dn":"cn=nobody,dc=example,dc=org"}}}"#;
+
+/// Forward admits only an id in the leader's latest membership: a certificate for member 2, which was
+/// never added, is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_certificate_for_a_non_member_is_refused_on_raft_routes() {
+async fn a_forward_from_a_non_member_certificate_is_refused() {
     let tmp = tempfile::tempdir().unwrap();
     let (dir, raft, access) = single_member(tmp.path()).await;
-    // Member 2 holds a valid certificate but was never added.
+    let (addr, _) = serve_tls(raft_app(&raft, &dir, &access, Auth::Certificate), false).await;
+    let mut conn = OneConnection::open_member(addr.port(), 2).await;
+    let (status, _) = conn
+        .send(Method::POST, "/raft/forward", FORWARD_DELETE)
+        .await;
+    assert_eq!(status, 403, "forward from a non-member certificate");
+}
+
+/// A node with no committed membership admits a certificate only for an id it was given: member 2 is
+/// not on its admit list, so its append is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_append_to_a_node_without_membership_refuses_a_non_admitted_id() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, raft, access) = uninitialized(tmp.path(), &[1]).await;
     let (addr, _) = serve_tls(raft_app(&raft, &dir, &access, Auth::Certificate), false).await;
     let mut conn = OneConnection::open_member(addr.port(), 2).await;
     let (status, _) = conn
         .send(Method::POST, "/raft/append", append_body(1000, 2))
         .await;
-    assert_eq!(status, 403, "append from a non-member certificate");
-    let (status, _) = conn.send(Method::POST, "/raft/forward", "{}").await;
-    assert_eq!(status, 403, "forward from a non-member certificate");
+    assert_eq!(status, 403, "append from a non-admitted certificate");
+}
+
+/// A snapshot body whose vote is from `leader` (valid JSON; no log, no data).
+fn snapshot_body(term: u64, leader: u64) -> String {
+    #[derive(serde::Serialize)]
+    struct Body {
+        vote: VoteOf<TypeConfig>,
+        meta: SnapshotMetaOf<TypeConfig>,
+        data: String,
+    }
+    serde_json::to_string(&Body {
+        vote: Vote::new_committed(term, leader),
+        meta: SnapshotMetaOf::<TypeConfig> {
+            last_log_id: None,
+            last_membership: Default::default(),
+        },
+        data: String::new(),
+    })
+    .unwrap()
+}
+
+/// A snapshot whose sender (its vote's leader) is not the certificate's member is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_snapshot_naming_another_sender_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, raft, access) = single_member(tmp.path()).await;
+    admit_learner(&raft, &access, 3).await;
+    let (addr, _) = serve_tls(raft_app(&raft, &dir, &access, Auth::Certificate), false).await;
+    let mut conn = OneConnection::open_member(addr.port(), 3).await;
+    let (status, _) = conn
+        .send(Method::POST, "/raft/snapshot", snapshot_body(1000, 1))
+        .await;
+    assert_eq!(status, 403, "snapshot from leader 1 sent by member 3");
+}
+
+/// Either mode: a certificate for member 3 with a valid bearer, and a body that names member 1, is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn either_mode_refuses_a_body_that_names_another_member() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, raft, access) = single_member(tmp.path()).await;
+    admit_learner(&raft, &access, 3).await;
+    let (addr, _) = serve_tls(raft_app(&raft, &dir, &access, Auth::Either), false).await;
+    // OneConnection sends the cluster secret as the bearer on every request.
+    let mut conn = OneConnection::open_member(addr.port(), 3).await;
+    let (status, _) = conn
+        .send(Method::POST, "/raft/append", append_body(1000, 1))
+        .await;
+    assert_eq!(status, 403, "certificate for 3 and bearer, body names 1");
+}
+
+/// A revoked member's certificate is refused on the Raft routes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revoked_members_certificate_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, raft, access) = single_member(tmp.path()).await;
+    admit_learner(&raft, &access, 3).await;
+    // The revoke's version gate reads member 3's release; record it directly.
+    access.observe_release(3, Some("0.7.0".into()));
+    talaan_raft::revoke_member(&raft, &access, 3).await.unwrap();
+    let (addr, _) = serve_tls(raft_app(&raft, &dir, &access, Auth::Certificate), false).await;
+    let mut conn = OneConnection::open_member(addr.port(), 3).await;
+    let (status, _) = conn
+        .send(Method::POST, "/raft/append", append_body(1000, 3))
+        .await;
+    assert_eq!(status, 403, "a revoked member's certificate");
+}
+
+/// Forward from a learner just added through membership is admitted (not refused as a non-member).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forward_from_a_just_added_learner_is_admitted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, raft, access) = single_member(tmp.path()).await;
+    admit_learner(&raft, &access, 3).await;
+    let (addr, _) = serve_tls(raft_app(&raft, &dir, &access, Auth::Certificate), false).await;
+    let mut conn = OneConnection::open_member(addr.port(), 3).await;
+    let (status, _) = conn
+        .send(Method::POST, "/raft/forward", FORWARD_DELETE)
+        .await;
+    assert!(
+        status != StatusCode::FORBIDDEN && status != StatusCode::UNAUTHORIZED,
+        "a learner's forward is admitted, got {status}"
+    );
 }
 
 /// A started member that was never formed and has no committed membership, given `admit` as its

@@ -53,6 +53,28 @@ impl HttpForwarder {
     }
 
     /// Like `new`, presenting `identity` (this member's certificate and key) to the leader when it asks.
+    /// Like `with_identity`, but the leader's chain must also pass a pinned member intermediate (see
+    /// `http::client_builder_pinned`). `pins` empty is `with_identity`. `identity_pem` is the certificate chain
+    /// and key, PEM. An empty secret sends no Authorization header.
+    pub fn with_identity_pinned(
+        cluster: Cluster,
+        secret: String,
+        ca_pem: &[u8],
+        pins: &[String],
+        identity_pem: Option<&[u8]>,
+    ) -> Result<Self, String> {
+        let client = crate::http::client_builder_pinned(ca_pem, pins, identity_pem)?
+            .connect_timeout(Duration::from_secs(2))
+            .pool_max_idle_per_host(0)
+            .build()
+            .map_err(|e| format!("raft forward client: {e}"))?;
+        Ok(Self {
+            cluster,
+            client,
+            secret,
+        })
+    }
+
     /// An empty secret sends no Authorization header (for certificate-only members).
     pub fn with_identity(
         cluster: Cluster,
@@ -212,6 +234,7 @@ pub fn router_with_auth(
         secret,
         auth,
         access: access.clone(),
+        forward: true,
     });
     Router::new()
         .route("/raft/forward", post(handle))

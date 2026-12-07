@@ -7,18 +7,16 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Changed
-- In the certificate modes (`Either` and `Certificate`), a Raft request that carries a member certificate is
-  checked against that member: the sender id in the message (the vote's candidate, the append's or snapshot's
-  leader) must equal the certificate's member id. Secret mode is unchanged.
-- In the certificate modes, a member certificate is admitted only for a member: a voter or learner of the
-  committed membership. Vote, prevote, append, snapshot and status are checked; forward gets the same check.
-  Release and compaction are unchanged. A certificate that is not admitted is refused with 403.
-- A member with no committed membership yet admits only the ids it was given: `form` sets them from the
-  founders, and `Cluster::admit_before_membership(ids)` sets them for a joiner. Without it, such a member
-  admits no certificate peer (fail closed). A joiner is given the founding member ids this way.
-- Outbound Raft clients can require a pinned member intermediate: `http::client_builder_pinned` takes the CA,
-  a list of SPKI pins, and an optional identity. The pinned intermediate must have signed the server leaf.
-  With no pins it behaves as `client_builder_with_identity`.
+- Certificate modes (`Either` and `Certificate`): the sender id in a Raft message (the vote's candidate, the
+  append's or snapshot's leader) must equal the certificate's member id. Secret mode is unchanged.
+- Certificate modes: a node with no committed membership admits a certificate only for an id it was given.
+  `form` gives it the founder ids, and `Cluster::admit_before_membership(ids)` gives them to a joiner. An unset
+  list admits none (fail closed). Once a membership is committed, any certificate the listener
+  verified and that is not revoked is admitted, subject to the sender rule. Revoked members stay refused.
+- Forward from a certificate is admitted only for an id in the leader's latest membership in its log.
+- Outbound: `http::client_builder_pinned`, `HttpNetwork::with_identity_pinned` and
+  `HttpForwarder::with_identity_pinned` require a pinned member intermediate (SPKI pin) to have signed the
+  server leaf. With no pins they behave as the existing constructors, which are unchanged.
 
 ### Added
 - **Cluster compaction in windows (0.8.0).** `Cluster::compact(before)` runs on the leader and cuts the

@@ -85,8 +85,9 @@ impl Auth {
 pub(crate) struct Gate {
     pub(crate) secret: String,
     pub(crate) auth: Auth,
-    /// Decides which certificate peers are members (`Access::admits`).
     pub(crate) access: Arc<Access>,
+    /// Forward's rule (`Access::admits_forward`) rather than the peer rule (`Access::admits`).
+    pub(crate) forward: bool,
 }
 
 /// Routes to merge into the server's HTTP listener. Snapshots and AppendEntries batches up to
@@ -140,6 +141,7 @@ pub fn router_with_auth(
         secret: secret.clone(),
         auth,
         access: access.clone(),
+        forward: false,
     });
     let protocol = Router::new()
         .route("/raft/append", post(append).layer(big()))
@@ -181,9 +183,8 @@ pub fn router_with_auth(
 
 /// Admits a request on a protocol route by the router's [`Auth`], from its headers and its
 /// certificate identity alone, before any extractor reads the body. In a certificate mode a verified
-/// certificate admits only a member (`Access::admits`): a voter or learner of the committed membership,
-/// or, before any membership is committed, an id the member was given (see `Cluster::admit_before_membership`).
-/// A certificate that is not admitted is refused with 403, except that `Either` also accepts the bearer.
+/// certificate is admitted by `Access::admits` (or `Access::admits_forward` on forward). A certificate that
+/// is not admitted is refused with 403, except that `Either` also accepts the bearer.
 pub(crate) async fn require_auth(
     State(gate): State<Arc<Gate>>,
     req: axum::extract::Request,
@@ -196,7 +197,14 @@ pub(crate) async fn require_auth(
         return next.run(req).await;
     }
     let peer = req.extensions().get::<PeerIdentity>().map(|p| p.id);
-    if peer.is_some_and(|id| gate.access.admits(id)) {
+    let admitted = peer.is_some_and(|id| {
+        if gate.forward {
+            gate.access.admits_forward(id)
+        } else {
+            gate.access.admits(id)
+        }
+    });
+    if admitted {
         return next.run(req).await;
     }
     if gate.auth == Auth::Either && bearer_ok(&gate.secret, req.headers()) {
@@ -746,6 +754,21 @@ impl HttpNetwork {
         Self::with_identity(secret, ca_pem, None)
     }
 
+    /// Like `with_identity`, but the server chain must also pass a pinned member intermediate (see
+    /// [`client_builder_pinned`]). `pins` empty is `with_identity`. `identity_pem` is the certificate chain
+    /// and key, PEM. An empty secret sends no Authorization header.
+    pub fn with_identity_pinned(
+        secret: String,
+        ca_pem: &[u8],
+        pins: &[String],
+        identity_pem: Option<&[u8]>,
+    ) -> Result<Self, String> {
+        let client = client_builder_pinned(ca_pem, pins, identity_pem)?
+            .build()
+            .map_err(|e| format!("raft HTTP client: {e}"))?;
+        Ok(Self { client, secret })
+    }
+
     /// Like `with_ca`, presenting `identity` (this member's certificate and key) to the peers that ask for
     /// one. Only the certificate mode needs it; `None` is `with_ca`. An empty secret sends no
     /// Authorization header (for certificate-only members).
@@ -1050,6 +1073,7 @@ mod secret_tests {
                     secret: secret.to_string(),
                     auth,
                     access: Arc::new(Access::new(1)),
+                    forward: false,
                 });
                 axum::Router::new()
                     .route("/x", post(ok))
