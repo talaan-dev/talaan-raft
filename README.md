@@ -63,7 +63,7 @@ restarts and snapshots. What the Raft routes do with it depends on the mode:
   when a member is removed.
 - `Secret`: the routers check only the cluster secret. Rotate the cluster secret when a member is removed.
 
-Removals applied by an earlier build are not on the removed list. For each such id, run `revoke_member(id)`.
+Removals applied by an earlier build are not on the removed list. Once every member runs this release and the version gate passes, run `revoke_member(id)` for each such id. Members running an earlier release do not apply the removed list, so upgrade every member before relying on it.
 
 ## Write forwarding
 
