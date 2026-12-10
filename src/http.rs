@@ -390,6 +390,14 @@ async fn add_member(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
     if let Err(e) = crate::check_member(&b.member, s.access.https_only()) {
         return membership(Err::<crate::Status, _>(e));
     }
+    // `local://` is the in-process test network; the library API still takes it, the HTTP route never does.
+    if b.member.raft_url.starts_with("local://") {
+        return (
+            StatusCode::BAD_REQUEST,
+            "raft_url \"local://\" is the in-process test network and is refused over HTTP",
+        )
+            .into_response();
+    }
     let release = crate::fetch_release(&s.client, &b.member.raft_url).await;
     s.access.observe_release(b.id, release);
     let compacts = crate::fetch_compacts(&s.client, &b.member.raft_url).await;
