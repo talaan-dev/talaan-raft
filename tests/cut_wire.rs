@@ -215,6 +215,31 @@ async fn wait_count(n: &Node, want: usize) {
     }
 }
 
+/// Wait until the leader's log is purged (its snapshot has been built and its entries dropped).
+async fn until_purged(n: &Node) {
+    let t = Instant::now();
+    while n.raft.metrics().borrow_watched().purged.is_none() {
+        assert!(
+            t.elapsed() < Duration::from_secs(60),
+            "the leader never purged its log"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Wait until `n` has applied a cut of `want`: its users can arrive before the Compact entry does.
+async fn wait_cut(n: &Node, want: u64) {
+    let t = Instant::now();
+    while n.store.compacted_scanned().unwrap() != want {
+        assert!(
+            t.elapsed() < Duration::from_secs(60),
+            "the member's cut is {}, not {want}",
+            n.store.compacted_scanned().unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// The member's kept events, as a comparable value.
 fn kept(s: &RedbStore) -> String {
     format!("{:?}", s.events_after(0, usize::MAX).unwrap())
@@ -236,13 +261,17 @@ async fn a_far_behind_member_takes_the_cut_and_follows_later_cuts() {
             cut_all(&a).await;
             assert!(a.store.compacted_scanned().unwrap() > 0, "the leader cut");
 
-            // Member 2 joins far behind: it has nothing, and the leader's log is long purged.
+            // Member 2 joins far behind: it has nothing. The leader must purge its log before the
+            // join, or it replays the entries (and the Compact) instead of sending the cut snapshot.
+            a.raft.trigger().snapshot().await.expect("trigger snapshot");
+            until_purged(&a).await;
             let b = node(2, &t2.path().join("b"), true).await;
             a.raft.add_learner(2, member(&b, 2), false).await.unwrap();
-            // The cut snapshot needs member 2's release and compactor, so poll before the next build.
+            // The cut snapshot needs member 2's release and compactor, so poll after the join.
             poll(&a).await;
-            a.raft.trigger().snapshot().await.expect("trigger snapshot");
             wait_count(&b, 300).await;
+            // The users arrive before the cut is applied: wait for the joiner's cut itself.
+            wait_cut(&b, a.store.compacted_scanned().unwrap()).await;
             assert_eq!(
                 b.store.compacted_scanned().unwrap(),
                 a.store.compacted_scanned().unwrap(),
