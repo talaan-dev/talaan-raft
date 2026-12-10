@@ -101,8 +101,9 @@ All notable changes to this project are documented here. The format follows
   authenticate by certificate only. The routers still refuse a missing or empty bearer in `Secret` mode.
 
 ### Fixed
-- `POST /raft/members` refuses a `local://` raft URL with 400. `local://` is the in-process test network; the
-  library API (`add_member`, `Cluster`) still accepts it.
+- `POST /raft/members` and `PUT /raft/members/{id}` refuse a `local://` raft URL with 400, after the usual URL
+  check. `local://` is the in-process test network; the library API (`add_member`, `set_addresses`, `Cluster`)
+  still accepts it.
 
 ## [0.6.0] - 2026-12-05
 
