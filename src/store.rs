@@ -368,9 +368,10 @@ fn encode(
     bytes.map_err(ioe)
 }
 
-/// The node ids in `old` that `new` no longer has, as a whole node set (voters and learners). A joint
-/// config keeps both sides, so an id leaves only when the final config drops it; a voter demoted to
-/// a learner stays in the set.
+/// The node ids in `old` that `new` no longer has, as a whole node set (voters and learners). A
+/// voter removal leaves the outgoing voter in the joint config, so it fires at the uniform config;
+/// a learner removal drops it from the joint config, so it fires there. A voter demoted to a
+/// learner stays in the set.
 fn departed(
     old: &StoredMembershipOf<TypeConfig>,
     new: &StoredMembershipOf<TypeConfig>,
@@ -777,6 +778,9 @@ impl StateMachine {
         let mut data_removed = data.removed.clone();
         let local: Applied = get_meta(&self.db, "applied")?.unwrap_or_default();
         data_removed.extend(local.removed);
+        // A member this one still lists but the snapshot's config drops was removed by a change this
+        // member missed (its log may be gone); the snapshot does not carry that change's record.
+        data_removed.extend(departed(&local.membership, &meta.last_membership));
         let events: Vec<DirectoryEvent> =
             data.events.into_iter().filter(|e| e.seq > have).collect();
         if data.format < 3 {
@@ -1169,7 +1173,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             let members = a.membership.membership().nodes().map(|(id, _)| *id);
             let ok = if scanned > 0 {
                 self.access.compaction_ok(members)
-            } else if !a.revoked.is_empty() || !a.removed.is_empty() {
+            } else if !a.revoked.is_empty() {
                 self.access.release_ok(members)
             } else {
                 true

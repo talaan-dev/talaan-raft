@@ -112,6 +112,9 @@ impl Access {
     /// (`RaftMetrics::membership_config`, which includes entries not yet committed). With no membership in
     /// the log, only an id this member was given.
     pub fn admits_forward(&self, id: u64) -> bool {
+        if self.is_removed(id) {
+            return false;
+        }
         let effective = self.raft.get().and_then(|raft| {
             let m = raft.metrics();
             let m = openraft::rt::WatchReceiver::borrow_watched(&m);
