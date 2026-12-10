@@ -54,9 +54,16 @@ sends from every member. `add_member` refuses that id from then on. A Revoke wai
 committed membership has no pending change and every member reports a `release` (set with
 `Cluster::with_release`, polled with `poll_releases`) at least the minimum; unknown counts as old.
 
-A member that a committed membership change drops (`remove_member`, without a Revoke) is refused in the
-same way on the Raft routers in the certificate modes, once that change applies on the member. `add_member`
-refuses its id too. Secret mode is unchanged.
+A member that a committed membership change drops (`remove_member`, without a Revoke) is recorded as removed
+once that change applies on the member. In every mode `add_member` refuses its id, and the id is kept across
+restarts and snapshots. What the Raft routes do with it depends on the mode:
+
+- `Certificate`: the routers refuse the removed id's certificate.
+- `Either`: the routers still admit a removed id that presents the cluster secret. Rotate the cluster secret
+  when a member is removed.
+- `Secret`: the routers check only the cluster secret. Rotate the cluster secret when a member is removed.
+
+Removals applied by an earlier build are not on the removed list. For each such id, run `revoke_member(id)`.
 
 ## Write forwarding
 

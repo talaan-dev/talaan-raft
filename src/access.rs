@@ -433,6 +433,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn admits_forward_refuses_a_removed_id_even_when_it_was_given() {
+        // No raft handle: the fallback is the given set. A removed id is refused before that set is read.
+        let a = Access::new(1);
+        a.set_admit([3, 4]);
+        a.add_removed([3]);
+        assert!(
+            !a.admits_forward(3),
+            "a removed id is refused on the forward route"
+        );
+        assert!(
+            a.admits_forward(4),
+            "an id that was not removed is still given"
+        );
+    }
+
+    #[test]
     fn release_numbers_compare_as_versions() {
         assert!(at_least("0.7.0", "0.7.0"));
         assert!(at_least("0.10.0", "0.9.9"));

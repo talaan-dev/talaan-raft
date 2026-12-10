@@ -295,13 +295,34 @@ impl OneConnection {
         path: &str,
         body: impl Into<axum::body::Bytes>,
     ) -> (StatusCode, String) {
-        let req = Request::builder()
+        self.send_as(method, path, body, true).await
+    }
+
+    /// Sends one request without the cluster secret: only the presented certificate can admit it.
+    async fn send_cert_only(
+        &mut self,
+        method: Method,
+        path: &str,
+        body: impl Into<axum::body::Bytes>,
+    ) -> (StatusCode, String) {
+        self.send_as(method, path, body, false).await
+    }
+
+    async fn send_as(
+        &mut self,
+        method: Method,
+        path: &str,
+        body: impl Into<axum::body::Bytes>,
+        bearer: bool,
+    ) -> (StatusCode, String) {
+        let mut req = Request::builder()
             .method(method)
             .uri(path)
-            .header(header::HOST, "localhost")
-            .header(header::AUTHORIZATION, format!("Bearer {SECRET}"))
-            .body(Full::new(body.into()))
-            .unwrap();
+            .header(header::HOST, "localhost");
+        if bearer {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {SECRET}"));
+        }
+        let req = req.body(Full::new(body.into())).unwrap();
         within(self.sender.ready()).await.unwrap();
         let resp = within(self.sender.send_request(req)).await.unwrap();
         let status = resp.status();
@@ -1597,6 +1618,17 @@ async fn wait_removed(access: &Access, id: u64) {
     .expect("the removal was never applied");
 }
 
+/// Waits until the store at `tmp` can be opened again, i.e. the stopped member's tasks let go of it.
+async fn wait_store_free(tmp: &Path) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while talaan_store_redb::RedbStore::open(&tmp.join("talaan.redb")).is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the stopped member never released its store");
+}
+
 /// Starts one member on `tmp` from its files, without forming it: the restart half of `single_member`.
 async fn restart_single(tmp: &Path) -> (Arc<Directory>, TalaanRaft, Arc<Access>) {
     let store = talaan_store_redb::RedbStore::open(&tmp.join("talaan.redb")).unwrap();
@@ -1667,9 +1699,10 @@ async fn a_committed_member_admits_a_leader_its_membership_lacks() {
     let (status, _) = conn
         .send(Method::POST, "/raft/append", append_body(1000, 9))
         .await;
-    assert!(
-        status != StatusCode::FORBIDDEN && status != StatusCode::UNAUTHORIZED,
-        "a leader the membership lacks is admitted, got {status}"
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a leader the membership lacks is admitted"
     );
 }
 
@@ -1684,8 +1717,7 @@ async fn a_removal_survives_a_restart() {
         wait_removed(&access, 3).await;
         raft.shutdown().await.unwrap();
     }
-    // A stopped member's tasks let go of its store shortly after shutdown (see tests/member_id.rs).
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    wait_store_free(tmp.path()).await;
     let (dir, raft, access) = restart_single(tmp.path()).await;
     assert!(access.is_removed(3), "the removal is restored on open");
     let (addr, _) = serve_tls(raft_app(&raft, &dir, &access, Auth::Certificate), false).await;
@@ -1696,5 +1728,32 @@ async fn a_removal_survives_a_restart() {
     assert_eq!(
         status, 403,
         "a removed member is still refused after a restart"
+    );
+}
+
+/// Either mode: a removed id is refused with a certificate alone, and admitted with the cluster secret
+/// (`refuse_revoked` is for revokes only; the bearer is the documented gap, see the CHANGELOG).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn either_mode_admits_a_removed_id_only_with_the_secret() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, raft, access) = single_member(tmp.path()).await;
+    admit_learner(&raft, &access, 3).await;
+    talaan_raft::remove_member(&raft, 3).await.unwrap();
+    wait_removed(&access, 3).await;
+    let (addr, _) = serve_tls(raft_app(&raft, &dir, &access, Auth::Either), false).await;
+    let mut conn = OneConnection::open_member(addr.port(), 3).await;
+    let (status, _) = conn
+        .send_cert_only(Method::POST, "/raft/append", append_body(1000, 3))
+        .await;
+    assert_eq!(
+        status, 403,
+        "a removed id with a certificate only is refused"
+    );
+    let (status, _) = conn
+        .send(Method::POST, "/raft/append", append_body(1000, 3))
+        .await;
+    assert_eq!(
+        status, 200,
+        "a removed id with the cluster secret is admitted in Either"
     );
 }

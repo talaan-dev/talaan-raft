@@ -14,10 +14,15 @@ All notable changes to this project are documented here. The format follows
   list admits none (fail closed). Once a membership is committed, any certificate the listener
   verified and that is not revoked or removed is admitted, subject to the sender rule. Revoked members stay
   refused.
-- Certificate modes: a member that a committed membership change drops (a removal, with or without a
-  revoke) is refused on the Raft routes once that change applies on the member. The id is kept across
-  restarts and snapshots, and `add_member` refuses it. Secret mode is unchanged.
-- Forward from a certificate is admitted only for an id in the leader's latest membership in its log.
+- A member that a committed membership change drops (a removal, with or without a revoke) is recorded as
+  removed when that change applies on the member, and in every mode `add_member` refuses the id. The id is kept
+  across restarts and snapshots, and a member that installs a snapshot also records the ids that snapshot
+  drops. In the certificate mode (`Certificate`) the Raft routes refuse the removed id's certificate. In `Either`
+  a removed id that presents the cluster secret is still admitted, and in `Secret` the routes check only the
+  secret. Rotate the cluster secret when a member is removed.
+- Removals applied by an earlier build are not on the removed list. For each such id, run `revoke_member(id)`.
+- Forward from a certificate is admitted only for an id in the leader's latest membership in its log, and never
+  for a removed id.
 - Outbound: `http::client_builder_pinned`, `HttpNetwork::with_identity_pinned` and
   `HttpForwarder::with_identity_pinned` require a pinned member intermediate (SPKI pin) to have signed the
   server leaf. With no pins they behave as the existing constructors, which are unchanged.

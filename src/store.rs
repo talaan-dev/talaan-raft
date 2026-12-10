@@ -780,7 +780,9 @@ impl StateMachine {
         data_removed.extend(local.removed);
         // A member this one still lists but the snapshot's config drops was removed by a change this
         // member missed (its log may be gone); the snapshot does not carry that change's record.
-        data_removed.extend(departed(&local.membership, &meta.last_membership));
+        if meta.last_membership.log_id().is_some() {
+            data_removed.extend(departed(&local.membership, &meta.last_membership));
+        }
         let events: Vec<DirectoryEvent> =
             data.events.into_iter().filter(|e| e.seq > have).collect();
         if data.format < 3 {
@@ -1314,6 +1316,50 @@ mod install_tests {
         // A voter demoted to a learner stays in the node set: not dropped.
         let demoted = cfg(vec![BTreeSet::from([1, 2])], &[1, 2, 3]);
         assert!(departed(&old, &demoted).is_empty());
+    }
+
+    #[test]
+    fn departed_fires_at_the_goal_of_a_real_change_members_joint() {
+        // The configs come from openraft's own ChangeMembers::apply and joint_with, not hand-built.
+        use openraft::ChangeMembers;
+        use openraft::membership::{RaftMembership, RaftMembershipEdit};
+        use std::collections::BTreeMap;
+        let node = || crate::Member {
+            raft_url: String::new(),
+            ldap_url: String::new(),
+            api_url: String::new(),
+        };
+        let nodes = |ids: &[u64]| {
+            ids.iter()
+                .map(|id| (*id, node()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let stored = |m: openraft::Membership<u64, crate::Member>| {
+            StoredMembershipOf::<TypeConfig>::new(None, m)
+        };
+        let old = openraft::Membership::<u64, crate::Member>::new(
+            vec![BTreeSet::from([1, 2, 3])],
+            nodes(&[1, 2, 3]),
+        )
+        .unwrap();
+        let goal = ChangeMembers::RemoveVoters(BTreeSet::from([3]))
+            .apply(&old, false)
+            .unwrap();
+        let joint = old.joint_with(&goal);
+        assert!(departed(&stored(old.clone()), &stored(joint.clone())).is_empty());
+        assert_eq!(departed(&stored(joint), &stored(goal)), vec![3]);
+
+        // A learner is dropped by the joint config itself, so it fires there.
+        let old = openraft::Membership::<u64, crate::Member>::new(
+            vec![BTreeSet::from([1, 2])],
+            nodes(&[1, 2, 3]),
+        )
+        .unwrap();
+        let goal = ChangeMembers::RemoveNodes(BTreeSet::from([3]))
+            .apply(&old, false)
+            .unwrap();
+        let joint = old.joint_with(&goal);
+        assert_eq!(departed(&stored(old), &stored(joint)), vec![3]);
     }
 
     #[test]
@@ -2446,6 +2492,143 @@ mod cut_tests {
             "payload": {"Normal": payload},
         }))
         .unwrap()
+    }
+
+    /// An entry whose payload is the membership `voters` over `nodes`, as the log carries it.
+    fn membership_entry(index: u64, voters: &[u64], nodes: &[u64]) -> EntryOf<TypeConfig> {
+        let node = || crate::Member {
+            raft_url: String::new(),
+            ldap_url: String::new(),
+            api_url: String::new(),
+        };
+        let m = openraft::Membership::<u64, crate::Member>::new(
+            vec![voters.iter().copied().collect::<BTreeSet<u64>>()],
+            nodes
+                .iter()
+                .map(|id| (*id, node()))
+                .collect::<std::collections::BTreeMap<u64, crate::Member>>(),
+        )
+        .unwrap();
+        let mut e = entry(index, serde_json::json!([]));
+        e.payload = EntryPayload::Membership(m);
+        e
+    }
+
+    #[tokio::test]
+    async fn a_follower_applies_a_removal_from_the_log_and_denies_the_id() {
+        // The real apply path (not put_meta): a membership entry that drops 3 is applied.
+        let t = tempfile::tempdir().unwrap();
+        let store = Arc::new(RedbStore::open(&t.path().join("talaan.redb")).unwrap());
+        let access = Arc::new(Access::new(1));
+        let mut sm = open_member(t.path(), &store, None, access.clone());
+        let stream = futures_util::stream::iter(vec![
+            Ok::<_, io::Error>((membership_entry(1, &[1, 2, 3], &[1, 2, 3]), None)),
+            Ok((membership_entry(2, &[1, 2], &[1, 2]), None)),
+        ]);
+        openraft::storage::RaftStateMachine::apply(&mut sm, stream)
+            .await
+            .unwrap();
+        assert!(access.is_removed(3), "the applied removal denies the id");
+        assert!(!access.is_removed(1) && !access.is_removed(2));
+        let a: Applied = get_meta(&sm.db, "applied").unwrap().unwrap();
+        assert_eq!(
+            a.removed,
+            BTreeSet::from([3]),
+            "and is recorded with the applied state"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_install_unions_the_local_removed_set_with_what_it_drops() {
+        // F3a with a non-empty local set: 3 is removed by a real apply, then a snapshot whose config
+        // drops 2 and whose own removed set carries 5 is installed. Both sides are kept, 2 is added.
+        let t = tempfile::tempdir().unwrap();
+        let store = Arc::new(RedbStore::open(&t.path().join("talaan.redb")).unwrap());
+        let access = Arc::new(Access::new(1));
+        let mut sm = open_member(t.path(), &store, None, access.clone());
+        let stream = futures_util::stream::iter(vec![
+            Ok::<_, io::Error>((membership_entry(1, &[1, 2, 3], &[1, 2, 3]), None)),
+            Ok((membership_entry(2, &[1, 2], &[1, 2]), None)),
+        ]);
+        openraft::storage::RaftStateMachine::apply(&mut sm, stream)
+            .await
+            .unwrap();
+        assert!(
+            access.is_removed(3),
+            "3 is removed locally before the install"
+        );
+        let snap_nodes = std::collections::BTreeMap::from([(
+            1u64,
+            crate::Member {
+                raft_url: String::new(),
+                ldap_url: String::new(),
+                api_url: String::new(),
+            },
+        )]);
+        let snap_m =
+            openraft::Membership::<u64, crate::Member>::new(vec![BTreeSet::from([1])], snap_nodes)
+                .unwrap();
+        let log = entry(3, serde_json::json!([])).log_id;
+        let meta = SnapshotMetaOf::<TypeConfig> {
+            last_log_id: Some(log),
+            last_membership: StoredMembershipOf::<TypeConfig>::new(Some(log), snap_m),
+        };
+        let body = encode(0, 2, 0, &BTreeSet::new(), &BTreeSet::from([5]), Vec::new()).unwrap();
+        sm.install(meta, Cursor::new(body)).unwrap();
+        assert!(access.is_removed(3), "the local removed id is kept");
+        assert!(access.is_removed(5), "the snapshot's removed id is taken");
+        assert!(
+            access.is_removed(2),
+            "an id the snapshot's config drops is added"
+        );
+        assert!(
+            !access.is_removed(1),
+            "a member the snapshot still lists is not removed"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_removal_alone_does_not_defer_a_policy_snapshot() {
+        // F2: no with_release here, so the release gate would fail for any member. A removal alone
+        // is not a reason to wait for it (only a Revoke is).
+        let t = tempfile::tempdir().unwrap();
+        let store = Arc::new(RedbStore::open(&t.path().join("talaan.redb")).unwrap());
+        let access = Arc::new(Access::new(1));
+        let mut sm = open_member(t.path(), &store, None, access.clone());
+        let stream = futures_util::stream::iter(vec![
+            Ok::<_, io::Error>((membership_entry(1, &[1, 2, 3], &[1, 2, 3]), None)),
+            Ok((membership_entry(2, &[1, 2], &[1, 2]), None)),
+        ]);
+        openraft::storage::RaftStateMachine::apply(&mut sm, stream)
+            .await
+            .unwrap();
+        assert!(
+            sm.try_create_snapshot_builder(false).await.is_some(),
+            "a removal-only history builds a policy snapshot without a release"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_forced_build_carries_a_non_empty_removed_set() {
+        // A forced build (a follower needs a snapshot now) skips the gate and writes format 2 with `removed`.
+        let t = tempfile::tempdir().unwrap();
+        let store = Arc::new(RedbStore::open(&t.path().join("talaan.redb")).unwrap());
+        let access = Arc::new(Access::new(1));
+        let mut sm = open_member(t.path(), &store, None, access.clone());
+        let stream = futures_util::stream::iter(vec![
+            Ok::<_, io::Error>((membership_entry(1, &[1, 2, 3], &[1, 2, 3]), None)),
+            Ok((membership_entry(2, &[1, 2], &[1, 2]), None)),
+        ]);
+        openraft::storage::RaftStateMachine::apply(&mut sm, stream)
+            .await
+            .unwrap();
+        let mut builder = sm.try_create_snapshot_builder(true).await.unwrap();
+        let snap = RaftSnapshotBuilder::build_snapshot(&mut builder)
+            .await
+            .unwrap();
+        let data = decode(&snap.snapshot.get_ref().clone()).unwrap();
+        assert_eq!(data.format, 2);
+        assert_eq!(data.removed, BTreeSet::from([3]));
     }
 
     #[tokio::test]
