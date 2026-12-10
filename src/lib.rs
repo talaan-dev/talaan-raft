@@ -648,7 +648,7 @@ pub async fn add_member(
     check_member(&member, access.https_only())?;
     let _one = MEMBERSHIP.lock().await;
     let now = ensure_leader(raft)?;
-    if access.is_revoked(id) {
+    if access.is_revoked(id) || access.is_removed(id) {
         return Err(MemberError::Refused(format!(
             "member {id} was removed from the cluster; use a new id"
         )));

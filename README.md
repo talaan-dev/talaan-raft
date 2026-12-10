@@ -54,6 +54,10 @@ sends from every member. `add_member` refuses that id from then on. A Revoke wai
 committed membership has no pending change and every member reports a `release` (set with
 `Cluster::with_release`, polled with `poll_releases`) at least the minimum; unknown counts as old.
 
+A member that a committed membership change drops (`remove_member`, without a Revoke) is refused in the
+same way on the Raft routers in the certificate modes, once that change applies on the member. `add_member`
+refuses its id too. Secret mode is unchanged.
+
 ## Write forwarding
 
 A write that reaches a follower is sent to the leader over the Raft port (`POST /raft/forward`,

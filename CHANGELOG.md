@@ -12,7 +12,11 @@ All notable changes to this project are documented here. The format follows
 - Certificate modes: a node with no committed membership admits a certificate only for an id it was given.
   `form` gives it the founder ids, and `Cluster::admit_before_membership(ids)` gives them to a joiner. An unset
   list admits none (fail closed). Once a membership is committed, any certificate the listener
-  verified and that is not revoked is admitted, subject to the sender rule. Revoked members stay refused.
+  verified and that is not revoked or removed is admitted, subject to the sender rule. Revoked members stay
+  refused.
+- Certificate modes: a member that a committed membership change drops (a removal, with or without a
+  revoke) is refused on the Raft routes once that change applies on the member. The id is kept across
+  restarts and snapshots, and `add_member` refuses it. Secret mode is unchanged.
 - Forward from a certificate is admitted only for an id in the leader's latest membership in its log.
 - Outbound: `http::client_builder_pinned`, `HttpNetwork::with_identity_pinned` and
   `HttpForwarder::with_identity_pinned` require a pinned member intermediate (SPKI pin) to have signed the

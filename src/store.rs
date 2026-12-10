@@ -214,6 +214,9 @@ struct Applied {
     /// Members removed by a committed Revoke. Written with `log_id`, so the two always agree.
     #[serde(default)]
     revoked: BTreeSet<u64>,
+    /// Members a committed membership change dropped, not revoked. Written with `log_id` too.
+    #[serde(default)]
+    removed: BTreeSet<u64>,
 }
 
 /// The newest snapshot this member built or installed: its meta, head, revoked set and cut. Its
@@ -244,6 +247,9 @@ struct Installing {
     /// The revoked set the snapshot carries, recorded once the install finishes.
     #[serde(default)]
     revoked: BTreeSet<u64>,
+    /// The removed set the snapshot carries (with the local one), recorded once the install finishes.
+    #[serde(default)]
+    removed: BTreeSet<u64>,
     /// The cut the snapshot carries (format 3); the steps to it run after the import.
     #[serde(default)]
     compacted_before: u64,
@@ -264,6 +270,8 @@ struct SnapshotData {
     format: u32,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     revoked: BTreeSet<u64>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    removed: BTreeSet<u64>,
 }
 
 fn format_one() -> u32 {
@@ -285,6 +293,8 @@ struct SnapshotV3 {
     compacted_before: u64,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     revoked: BTreeSet<u64>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    removed: BTreeSet<u64>,
     kept: Vec<DirectoryEvent>,
 }
 
@@ -294,6 +304,7 @@ struct Decoded {
     format: u32,
     compacted_before: u64,
     revoked: BTreeSet<u64>,
+    removed: BTreeSet<u64>,
     events: Vec<DirectoryEvent>,
 }
 
@@ -311,6 +322,7 @@ fn decode(bytes: &[u8]) -> io::Result<Decoded> {
             format: 3,
             compacted_before: s.compacted_before,
             revoked: s.revoked,
+            removed: s.removed,
             events: s.kept,
         });
     }
@@ -321,6 +333,7 @@ fn decode(bytes: &[u8]) -> io::Result<Decoded> {
         format: d.format,
         compacted_before: 0,
         revoked: d.revoked,
+        removed: d.removed,
         events: d.events,
     })
 }
@@ -331,6 +344,7 @@ fn encode(
     format: u32,
     compacted_before: u64,
     revoked: &BTreeSet<u64>,
+    removed: &BTreeSet<u64>,
     events: Vec<DirectoryEvent>,
 ) -> io::Result<Vec<u8>> {
     let bytes = if format == 3 {
@@ -339,6 +353,7 @@ fn encode(
             format,
             compacted_before,
             revoked: revoked.clone(),
+            removed: removed.clone(),
             kept: events,
         })
     } else {
@@ -347,9 +362,25 @@ fn encode(
             events,
             format,
             revoked: revoked.clone(),
+            removed: removed.clone(),
         })
     };
     bytes.map_err(ioe)
+}
+
+/// The node ids in `old` that `new` no longer has, as a whole node set (voters and learners). A joint
+/// config keeps both sides, so an id leaves only when the final config drops it; a voter demoted to
+/// a learner stays in the set.
+fn departed(
+    old: &StoredMembershipOf<TypeConfig>,
+    new: &StoredMembershipOf<TypeConfig>,
+) -> Vec<u64> {
+    let kept: BTreeSet<u64> = new.membership().nodes().map(|(id, _)| *id).collect();
+    old.membership()
+        .nodes()
+        .map(|(id, _)| *id)
+        .filter(|id| !kept.contains(id))
+        .collect()
 }
 
 /// The lowest format the committed state needs (design 5, minimal-format rule): 3 once history was
@@ -506,6 +537,7 @@ pub(crate) fn open(
         .unwrap_or_default();
     access.set_committed(&a.membership);
     access.replace_revoked(a.revoked);
+    access.replace_removed(a.removed);
     // A cut that predates this start still needs every joiner to have a compactor (`add_member`).
     if sm.scanned().map_err(|e| e.to_string())? > 0 {
         access.set_cut();
@@ -523,7 +555,7 @@ impl StateMachine {
                 // The snapshot's events are all in: the cut steps (resumed from the scan point),
                 // then record what the install would have. The bytes are rebuilt at open.
                 self.compact_to(m.compacted_before)?;
-                self.finish_install(&m.meta, now, m.revoked, m.compacted_before, None)?;
+                self.finish_install(&m.meta, now, m.revoked, m.removed, m.compacted_before, None)?;
                 return Ok(());
             }
             if now != m.from_head {
@@ -741,6 +773,10 @@ impl StateMachine {
             }
         }
         let data_revoked = data.revoked.clone();
+        // The local removed set is kept: a snapshot never un-drops an id this member already dropped.
+        let mut data_removed = data.removed.clone();
+        let local: Applied = get_meta(&self.db, "applied")?.unwrap_or_default();
+        data_removed.extend(local.removed);
         let events: Vec<DirectoryEvent> =
             data.events.into_iter().filter(|e| e.seq > have).collect();
         if data.format < 3 {
@@ -765,6 +801,7 @@ impl StateMachine {
                 from_head: have,
                 target_head,
                 revoked: data_revoked.clone(),
+                removed: data_removed.clone(),
                 compacted_before: cut,
             },
         )?;
@@ -792,7 +829,14 @@ impl StateMachine {
             )));
         }
         self.compact_to(cut)?;
-        self.finish_install(&meta, now, data_revoked, cut, Some(snapshot.into_inner()))
+        self.finish_install(
+            &meta,
+            now,
+            data_revoked,
+            data_removed,
+            cut,
+            Some(snapshot.into_inner()),
+        )
     }
 
     /// Record an installed snapshot (`Applied`, the snapshot record and its bytes) and drop the
@@ -803,6 +847,7 @@ impl StateMachine {
         meta: &SnapshotMetaOf<TypeConfig>,
         now: u64,
         revoked: BTreeSet<u64>,
+        removed: BTreeSet<u64>,
         compacted_before: u64,
         body: Option<Vec<u8>>,
     ) -> io::Result<()> {
@@ -811,6 +856,7 @@ impl StateMachine {
             membership: meta.last_membership.clone(),
             head: now,
             revoked: revoked.clone(),
+            removed: removed.clone(),
         };
         let rec = SnapshotRecord {
             meta: meta.clone(),
@@ -840,6 +886,7 @@ impl StateMachine {
         tx.commit().map_err(ioe)?;
         self.access.set_committed(&a.membership);
         self.access.replace_revoked(revoked);
+        self.access.replace_removed(removed);
         Ok(())
     }
 
@@ -898,9 +945,9 @@ impl StateMachine {
         let Some(events) = self.kept_upto(a.head, scanned)? else {
             return Ok(None);
         };
-        let format = snapshot_format(!a.revoked.is_empty(), scanned > 0);
+        let format = snapshot_format(!a.revoked.is_empty() || !a.removed.is_empty(), scanned > 0);
         let cut = if format == 3 { scanned } else { 0 };
-        let body = encode(a.head, format, cut, &a.revoked, events)?;
+        let body = encode(a.head, format, cut, &a.revoked, &a.removed, events)?;
         let rec = SnapshotRecord {
             meta: SnapshotMetaOf::<TypeConfig> {
                 last_log_id: a.log_id,
@@ -1037,6 +1084,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             let mut revoked = None;
             let mut compact = None;
             let mut membership = false;
+            let mut dropped = Vec::new();
             let out = match entry.payload {
                 EntryPayload::Blank => vec![],
                 EntryPayload::Normal(Entry::Events(batch)) => {
@@ -1064,7 +1112,10 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                     vec![]
                 }
                 EntryPayload::Membership(m) => {
-                    a.membership = StoredMembershipOf::<TypeConfig>::new(Some(log_id), m);
+                    let next = StoredMembershipOf::<TypeConfig>::new(Some(log_id), m);
+                    dropped = departed(&a.membership, &next);
+                    a.removed.extend(dropped.iter().copied());
+                    a.membership = next;
                     membership = true;
                     vec![]
                 }
@@ -1080,6 +1131,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             if let Some(id) = revoked {
                 self.access.add_revoked(id);
             }
+            self.access.add_removed(dropped);
             if let Some(r) = responder {
                 r.send(out);
             }
@@ -1117,7 +1169,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             let members = a.membership.membership().nodes().map(|(id, _)| *id);
             let ok = if scanned > 0 {
                 self.access.compaction_ok(members)
-            } else if !a.revoked.is_empty() {
+            } else if !a.revoked.is_empty() || !a.removed.is_empty() {
                 self.access.release_ok(members)
             } else {
                 true
@@ -1216,6 +1268,7 @@ mod install_tests {
                 events,
                 format: 1,
                 revoked: BTreeSet::new(),
+                removed: BTreeSet::new(),
             })
             .unwrap(),
         )
@@ -1223,6 +1276,79 @@ mod install_tests {
 
     fn marker(sm: &StateMachine) -> Option<Installing> {
         get_meta(&sm.db, "installing").unwrap()
+    }
+
+    #[test]
+    fn departed_ids_leave_only_when_the_final_config_drops_them() {
+        let node = || crate::Member {
+            raft_url: String::new(),
+            ldap_url: String::new(),
+            api_url: String::new(),
+        };
+        let cfg = |voters: Vec<BTreeSet<u64>>, nodes: &[u64]| {
+            StoredMembershipOf::<TypeConfig>::new(
+                None,
+                openraft::Membership::new(
+                    voters,
+                    nodes
+                        .iter()
+                        .map(|id| (*id, node()))
+                        .collect::<std::collections::BTreeMap<_, _>>(),
+                )
+                .unwrap(),
+            )
+        };
+        let old = cfg(vec![BTreeSet::from([1, 2, 3])], &[1, 2, 3]);
+        // Joint: 3 has left the voters but is still in the node set, so it is not dropped yet.
+        let joint = cfg(
+            vec![BTreeSet::from([1, 2, 3]), BTreeSet::from([1, 2])],
+            &[1, 2, 3],
+        );
+        assert!(departed(&old, &joint).is_empty());
+        let fin = cfg(vec![BTreeSet::from([1, 2])], &[1, 2]);
+        assert_eq!(departed(&joint, &fin), vec![3]);
+        // A voter demoted to a learner stays in the node set: not dropped.
+        let demoted = cfg(vec![BTreeSet::from([1, 2])], &[1, 2, 3]);
+        assert!(departed(&old, &demoted).is_empty());
+    }
+
+    #[test]
+    fn an_installed_snapshot_carries_the_removed_set_across_a_restart() {
+        // A member that installs a snapshot taken after a removal refuses the removed id, and still
+        // does after a restart: the set is in the body and is written with the applied record.
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let access = Arc::new(Access::new(1));
+        let (log, sm) = open(
+            &t.path().join("raft.redb"),
+            dir(t.path()),
+            1,
+            access.clone(),
+            None,
+        )
+        .unwrap();
+        let (head, evs) = snapshot();
+        let body = encode(head, 2, 0, &BTreeSet::new(), &BTreeSet::from([3]), evs).unwrap();
+        sm.install(SnapshotMetaOf::<TypeConfig>::default(), Cursor::new(body))
+            .unwrap();
+        assert!(
+            access.is_removed(3),
+            "the install applies the snapshot's removed set"
+        );
+        drop((log, sm));
+        let fresh_access = Arc::new(Access::new(1));
+        let _reopened = open(
+            &t.path().join("raft.redb"),
+            dir(t.path()),
+            1,
+            fresh_access.clone(),
+            None,
+        )
+        .unwrap();
+        assert!(
+            fresh_access.is_removed(3),
+            "the removal is restored on open"
+        );
     }
 
     #[test]
@@ -1351,6 +1477,7 @@ mod install_tests {
                 "installing",
                 &Installing {
                     revoked: BTreeSet::new(),
+                    removed: BTreeSet::new(),
                     meta: SnapshotMetaOf::<TypeConfig>::default(),
                     from_head: from,
                     target_head: target,
@@ -1594,7 +1721,7 @@ mod golden {
 
     #[test]
     fn format_three_is_refused_by_the_071_reader() {
-        let body = encode(7, 3, 2, &BTreeSet::from([7]), vec![]).unwrap();
+        let body = encode(7, 3, 2, &BTreeSet::from([7]), &BTreeSet::new(), vec![]).unwrap();
         let text = String::from_utf8(body.clone()).unwrap();
         assert!(
             text.contains(r#""format":3"#) && text.contains(r#""compacted_before":2"#),
@@ -1613,7 +1740,7 @@ mod golden {
         let format = snapshot_format(!d.revoked.is_empty(), false);
         assert_eq!(format, 1);
         assert_eq!(
-            encode(d.head, format, 0, &d.revoked, d.events).unwrap(),
+            encode(d.head, format, 0, &d.revoked, &BTreeSet::new(), d.events).unwrap(),
             bytes
         );
     }
@@ -1634,6 +1761,7 @@ mod golden {
             events: vec![],
             format: 2,
             revoked: BTreeSet::from([7]),
+            removed: BTreeSet::new(),
         };
         let json = serde_json::to_string(&data).unwrap();
         assert!(json.contains(r#""format":2"#) && json.contains(r#""revoked":[7]"#));
@@ -1706,6 +1834,7 @@ mod gate_tests {
             membership,
             head: 0,
             revoked: BTreeSet::from([7]),
+            removed: BTreeSet::new(),
         };
         put_meta(&sm.db, "applied", &applied).unwrap();
         access.add_revoked(7);
@@ -1826,6 +1955,7 @@ mod cut_tests {
                 membership: Default::default(),
                 head,
                 revoked: BTreeSet::new(),
+                removed: BTreeSet::new(),
             },
         )
         .unwrap();
@@ -1929,15 +2059,39 @@ mod cut_tests {
         fs.import_batch(&events).unwrap();
         set_applied(&fsm, head);
         fs.compact(5).unwrap();
-        let f1 = encode(head, 1, 0, &BTreeSet::new(), events.clone()).unwrap();
+        let f1 = encode(
+            head,
+            1,
+            0,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            events.clone(),
+        )
+        .unwrap();
         refused(&fsm, f1, "refusing a format 1 snapshot");
 
         // A cut of 0, or a cut past head + 1, is not a format 3 snapshot this member accepts.
         let (_, zero) = fresh(&t.path().join("zero"));
-        let c0 = encode(head, 3, 0, &BTreeSet::new(), events.clone()).unwrap();
+        let c0 = encode(
+            head,
+            3,
+            0,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            events.clone(),
+        )
+        .unwrap();
         refused(&zero, c0, "is not one this member accepts");
         let (_, far) = fresh(&t.path().join("far"));
-        let past = encode(head, 3, head + 2, &BTreeSet::new(), events.clone()).unwrap();
+        let past = encode(
+            head,
+            3,
+            head + 2,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            events.clone(),
+        )
+        .unwrap();
         refused(&far, past, "is not one this member accepts");
 
         // A member already past the cut refuses it.
@@ -1945,14 +2099,22 @@ mod cut_tests {
         ahead_store.import_batch(&events).unwrap();
         set_applied(&ahead_sm, head);
         ahead_store.compact(12).unwrap();
-        let behind = encode(head, 3, 6, &BTreeSet::new(), events.clone()).unwrap();
+        let behind = encode(
+            head,
+            3,
+            6,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            events.clone(),
+        )
+        .unwrap();
         refused(&ahead_sm, behind, "is behind this member's scan point");
 
         // The events must be the cut's kept rows: a row at or above the cut missing is refused.
         let (_, gap) = fresh(&t.path().join("gap"));
         let mut short = events.clone();
         short.retain(|e| e.seq != head);
-        let torn = encode(head, 3, 3, &BTreeSet::new(), short).unwrap();
+        let torn = encode(head, 3, 3, &BTreeSet::new(), &BTreeSet::new(), short).unwrap();
         refused(&gap, torn, "do not match its cut");
     }
 
@@ -2033,6 +2195,7 @@ mod cut_tests {
             membership: Default::default(),
             head: 30,
             revoked: BTreeSet::new(),
+            removed: BTreeSet::new(),
         };
         put_meta(&sm.db, "applied", &applied(30)).unwrap();
         sm.build().unwrap();
@@ -2059,6 +2222,49 @@ mod cut_tests {
         // A member that applied the cut is at 31 or later, so it is past the stored snapshot.
         let applied_now = get_meta::<Applied>(&sm.db, "applied").unwrap().unwrap();
         assert!(applied_now.log_id.unwrap().index() >= cut_at);
+    }
+
+    #[test]
+    fn a_snapshot_built_after_a_removal_carries_it_to_the_installer() {
+        // No Revoke anywhere: the leader only dropped member 3. Its built snapshot must carry the set
+        // (format 2 uncut, format 3 when cut), and a member that installs it refuses 3 too.
+        for cut in [0, 3] {
+            let evs = history(5);
+            let head = evs.len() as u64;
+            let t = tempfile::tempdir().unwrap();
+            let (ls, lsm) = fresh(&t.path().join("leader"));
+            ls.commit_batch(evs).unwrap();
+            put_meta(
+                &lsm.db,
+                "applied",
+                &Applied {
+                    log_id: None,
+                    membership: Default::default(),
+                    head,
+                    revoked: BTreeSet::new(),
+                    removed: BTreeSet::from([3]),
+                },
+            )
+            .unwrap();
+            if cut > 0 {
+                ls.compact(cut).unwrap();
+            }
+            let body = lsm.build().unwrap().snapshot.get_ref().clone();
+            let d = decode(&body).unwrap();
+            assert_eq!(
+                d.removed,
+                BTreeSet::from([3]),
+                "cut {cut}: the body carries the set"
+            );
+            assert_eq!(d.format, if cut > 0 { 3 } else { 2 }, "cut {cut}");
+            let (_fs, fsm) = fresh(&t.path().join("follower"));
+            fsm.install(Default::default(), Cursor::new(body))
+                .unwrap_or_else(|e| panic!("cut {cut}: install failed: {e}"));
+            assert!(
+                fsm.access.is_removed(3),
+                "cut {cut}: the installer refuses 3"
+            );
+        }
     }
 
     #[test]
@@ -2131,6 +2337,7 @@ mod cut_tests {
                 from_head: 0,
                 target_head: head,
                 revoked: BTreeSet::new(),
+                removed: BTreeSet::new(),
                 compacted_before: 12,
             },
         )
@@ -2203,6 +2410,7 @@ mod cut_tests {
                 membership,
                 head: store.head().unwrap(),
                 revoked: BTreeSet::new(),
+                removed: BTreeSet::new(),
             },
         )
         .unwrap();
@@ -2419,7 +2627,7 @@ mod cut_tests {
         fs.import_batch(&events).unwrap();
         set_applied(&fsm, head);
         fs.compact(4).unwrap();
-        let f2 = encode(head, 2, 0, &BTreeSet::from([7]), events).unwrap();
+        let f2 = encode(head, 2, 0, &BTreeSet::from([7]), &BTreeSet::new(), events).unwrap();
         let err = fsm
             .install(Default::default(), Cursor::new(f2))
             .expect_err("a cut member refuses format 2")
