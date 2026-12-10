@@ -19,7 +19,7 @@ All notable changes to this project are documented here. The format follows
   server leaf. With no pins they behave as the existing constructors, which are unchanged.
 
 ### Added
-- **Cluster compaction in windows (0.8.0).** `Cluster::compact(before)` runs on the leader and cuts the
+- **Cluster compaction in windows (for talaan 0.8.0).** `Cluster::compact(before)` runs on the leader and cuts the
   directory's history one window at a time: each window is one log entry, `{"compact":{"before":N}}`
   (`Entry::Compact`), and no window moves the scan point more than `COMPACT_WINDOW` (1000) sequence numbers. The
   leader picks the cut and writes it into the entry, so every member applies the same one. Each call returns
