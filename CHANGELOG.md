@@ -7,6 +7,22 @@ All notable changes to this project are documented here. The format follows
 ## [Unreleased]
 
 ### Changed
+- Outbound Raft and forward clients with pinned member intermediates (`http::client_builder_pinned_for`,
+  `HttpNetwork::with_identity_pinned`, `HttpForwarder::with_identity_pinned`) now check that the server
+  certificate names the member the client dials (its URI SAN). A certificate for one member is refused at
+  another member's address.
+- Member records can carry the SPKI pin of the member certificate (`Member::spki`). In `Certificate` mode
+  `add_member` requires it; in `Either` mode an add without a pin is allowed and stays unbound (`Either` is a
+  migration mode; use `Certificate` for key-bound membership). A pin that is given is enforced for a certificate
+  alone. In `Either`, a request that also carries the cluster secret is admitted whatever the key of its
+  certificate. The Raft and forward routes refuse a certificate whose key does not match the record.
+  To renew a key, run `rebind_member` first, then restart the member with the new certificate. From the rebind
+  until that restart, the member's outgoing Raft messages (with the old certificate) are refused by its peers.
+  `rebind_member` (`PUT /raft/members/{id}/spki`, with the cluster secret) sets a new pin for a renewed key. A
+  removed or revoked id cannot be rebound. Records written before this release have no pin: they are admitted
+  by id alone. Each such admission is counted by `Access::unbound_admissions()`, and the first one for each
+  id logs a warning. Rebind every member after upgrading. Running an earlier release drops the binding, so
+  rebind after any downgrade and upgrade again.
 - Certificate modes (`Either` and `Certificate`): the sender id in a Raft message (the vote's candidate, the
   append's or snapshot's leader) must equal the certificate's member id. Secret mode is unchanged.
 - Certificate modes: a node with no committed membership admits a certificate only for an id it was given.

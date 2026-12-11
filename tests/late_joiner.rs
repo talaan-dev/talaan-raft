@@ -56,6 +56,8 @@ fn member(n: &Node, id: u64) -> Member {
         raft_url: n.url.clone(),
         ldap_url: format!("ldap://n{id}:389"),
         api_url: String::new(),
+
+        spki: None,
     }
 }
 

@@ -53,6 +53,12 @@ pub struct Access {
     scan: OnceLock<Arc<dyn crate::Compactor>>,
     /// Set in certificate mode: member raft URLs must be https.
     https_only: AtomicBool,
+    /// Admissions by id alone (see `key_matches`).
+    unbound: std::sync::atomic::AtomicU64,
+    /// Ids already warned about as unbound (one log line per id per process).
+    unbound_warned: Mutex<BTreeSet<u64>>,
+    /// Set by the routers in `Certificate` mode (not `Either`): the certificate is the only credential.
+    certificate: AtomicBool,
     /// Whether a membership has been committed here (false for an uninitialized member). Written where a
     /// membership entry applies, a snapshot installs, or the store opens.
     committed: AtomicBool,
@@ -79,6 +85,9 @@ impl Access {
             cut: AtomicBool::new(false),
             seen_compacts: Mutex::new(BTreeMap::new()),
             https_only: AtomicBool::new(false),
+            unbound: std::sync::atomic::AtomicU64::new(0),
+            unbound_warned: Mutex::default(),
+            certificate: AtomicBool::new(false),
             scan: OnceLock::new(),
             committed: AtomicBool::new(false),
             admit: RwLock::new(BTreeSet::new()),
@@ -124,6 +133,56 @@ impl Access {
                 .then(|| eff.membership().nodes().any(|(n, _)| *n == id))
         });
         effective.unwrap_or_else(|| self.admit.read().unwrap().contains(&id))
+    }
+
+    /// Whether a verified certificate for member `id` whose key has SPKI digest `spki` matches the record
+    /// this member holds for `id`. It reads the effective membership, as `admits_forward` does. A record
+    /// with no `spki` (written before the binding, or in a cluster without certificates), and an id with
+    /// no record yet (before the first membership), is admitted by id alone and counted in
+    /// [`Access::unbound_admissions`].
+    pub fn key_matches(&self, id: u64, spki: &[u8; 32]) -> bool {
+        // No raft handle yet: no membership is known. In Certificate mode that refuses; no Raft route
+        // is served before `Cluster::start` sets the handle.
+        if self.raft.get().is_none() {
+            return !self.certificate_only();
+        }
+        let record = self.raft.get().and_then(|raft| {
+            let m = raft.metrics();
+            let m = openraft::rt::WatchReceiver::borrow_watched(&m);
+            let eff = m.membership_config.clone();
+            eff.log_id()
+                .is_some()
+                .then(|| eff.membership().get_node(&id).cloned())
+        });
+        match record.flatten().and_then(|m| m.spki) {
+            Some(pin) => pin == crate::tls::spki_pin_of(spki),
+            None => {
+                self.unbound.fetch_add(1, Ordering::Relaxed);
+                if self.unbound_warned.lock().unwrap().insert(id) {
+                    tracing::warn!(
+                        member = id,
+                        "member {id} admitted without a bound key; rebind it (PUT /raft/members/{id}/spki)"
+                    );
+                }
+                true
+            }
+        }
+    }
+
+    /// Certificate admissions this member made without a bound key (see [`Access::key_matches`]). One
+    /// warning per id is logged as well.
+    pub fn unbound_admissions(&self) -> u64 {
+        self.unbound.load(Ordering::Relaxed)
+    }
+
+    /// Whether the routers run in `Certificate` mode, where the certificate is the only credential.
+    pub fn certificate_only(&self) -> bool {
+        self.certificate.load(Ordering::SeqCst)
+    }
+
+    /// Mark this member as running in `Certificate` mode (set by the routers).
+    pub(crate) fn require_certificate(&self) {
+        self.certificate.store(true, Ordering::SeqCst);
     }
 
     /// Give this access the raft handle, so `admits_forward` reads the effective membership (`Cluster::start`).

@@ -43,6 +43,8 @@ pub struct HttpForwarder {
     cluster: Cluster,
     client: reqwest::Client,
     secret: String,
+    /// Pinned mode: one client per leader (see `PinnedClients`), so the leader's certificate must name it.
+    pinned: crate::http::PinnedClients,
 }
 
 impl HttpForwarder {
@@ -71,6 +73,7 @@ impl HttpForwarder {
             cluster,
             client,
             secret,
+            pinned: crate::http::PinnedClients::new(ca_pem, pins, identity_pem),
         })
     }
 
@@ -91,6 +94,7 @@ impl HttpForwarder {
             cluster,
             client,
             secret,
+            pinned: crate::http::PinnedClients::default(),
         })
     }
 
@@ -118,8 +122,8 @@ impl HttpForwarder {
             let leader = st
                 .leader
                 .filter(|l| *l != st.id && !access.is_revoked(*l))
-                .and_then(|l| st.members.get(&l).cloned());
-            let Some(leader) = leader else {
+                .and_then(|l| st.members.get(&l).cloned().map(|m| (l, m)));
+            let Some((leader_id, leader)) = leader else {
                 if start.elapsed() >= FIND_LEADER {
                     return Err(DirError::Unavailable("no leader reachable".into()));
                 }
@@ -127,12 +131,7 @@ impl HttpForwarder {
                 continue;
             };
             tries += 1;
-            let url = format!("{}/raft/forward", leader.raft_url.trim_end_matches('/'));
-            let sent = crate::http::with_secret(self.client.post(&url), &self.secret)
-                .timeout(REQUEST_TIMEOUT)
-                .json(&body)
-                .send()
-                .await;
+            let sent = self.post_leader(leader_id, &leader.raft_url, &body).await;
             let clean_retry = match sent {
                 Err(e) if e.is_connect() => true, // nothing was sent
                 Err(e) => {
@@ -177,6 +176,25 @@ impl HttpForwarder {
             }
             tokio::time::sleep(Duration::from_millis(200 * tries as u64)).await;
         }
+    }
+}
+
+impl HttpForwarder {
+    /// One forwarded request to the leader `leader_id` at `base`. The client is the one for that member
+    /// and address, so in pinned mode its certificate must name `leader_id`.
+    async fn post_leader<B: Serialize>(
+        &self,
+        leader_id: u64,
+        base: &str,
+        body: &B,
+    ) -> reqwest::Result<reqwest::Response> {
+        let url = format!("{}/raft/forward", base.trim_end_matches('/'));
+        let client = self.pinned.client(&self.client, leader_id, base, true);
+        crate::http::with_secret(client.post(&url), &self.secret)
+            .timeout(REQUEST_TIMEOUT)
+            .json(body)
+            .send()
+            .await
     }
 }
 
@@ -229,6 +247,9 @@ pub fn router_with_auth(
     // Set here, at construction; an in-process `add_member` made before any such router is not covered.
     if auth != crate::http::Auth::Secret {
         access.require_https();
+        if auth == crate::http::Auth::Certificate {
+            access.require_certificate();
+        }
     }
     let gate = Arc::new(crate::http::Gate {
         secret,
@@ -261,5 +282,114 @@ async fn handle(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
         // Referral: not the leader (the follower retries elsewhere); anything else is the answer.
         Ok(Err(e)) => (StatusCode::UNPROCESSABLE_ENTITY, Json(e)).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod pinned_leader_tests {
+    //! A forward to a leader whose certificate names another member is refused in pinned mode.
+    use super::*;
+    use rcgen::{
+        BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+        KeyPair, SanType,
+    };
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A root, an intermediate under it (the pin), and a leaf for member 9 under the intermediate.
+    fn pki() -> (String, String, Vec<u8>, String) {
+        let key = KeyPair::generate().unwrap();
+        let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+        p.is_ca = IsCa::Ca(BasicConstraints::Constrained(1));
+        p.distinguished_name
+            .push(DnType::CommonName, "forward test root");
+        let root = p.self_signed(&key).unwrap();
+        let root_issuer = Issuer::new(p, key);
+
+        let key = KeyPair::generate().unwrap();
+        let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+        p.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        p.distinguished_name
+            .push(DnType::CommonName, "forward test intermediate");
+        let int = p.signed_by(&key, &root_issuer).unwrap();
+        let int_issuer = Issuer::new(p, key);
+        let int_der = int.der().to_vec();
+        let pin = crate::tls::spki_pin(&int_der).unwrap();
+
+        let key = KeyPair::generate().unwrap();
+        let mut p = CertificateParams::new(Vec::<String>::new()).unwrap();
+        p.subject_alt_names = vec![
+            SanType::URI("urn:talaan:forward-test:member:9".try_into().unwrap()),
+            SanType::DnsName("localhost".try_into().unwrap()),
+        ];
+        p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let leaf = p.signed_by(&key, &int_issuer).unwrap();
+        let chain = format!("{}{}", leaf.pem(), int.pem());
+        (root.pem(), chain, key.serialize_der(), pin)
+    }
+
+    /// A TLS server presenting `chain` (leaf first) that answers every request with 200.
+    async fn serve(chain: &str, key_der: &[u8]) -> u16 {
+        let certs = CertificateDer::pem_slice_iter(chain.as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = PrivateKeyDer::try_from(key_der.to_vec()).unwrap();
+        let cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(cfg));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut tls) = acceptor.accept(tcp).await {
+                        let mut buf = [0u8; 1024];
+                        let _ = tls.read(&mut buf).await;
+                        let _ = tls
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                            .await;
+                        let _ = tls.shutdown().await;
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn a_forward_to_a_leader_whose_certificate_names_another_member_is_refused() {
+        let (root, chain, key, pin) = pki();
+        let port = serve(&chain, &key).await;
+        let fwd = HttpForwarder::with_identity_pinned(
+            Cluster::new(1),
+            String::new(),
+            root.as_bytes(),
+            std::slice::from_ref(&pin),
+            None,
+        )
+        .unwrap();
+        let base = format!("https://localhost:{port}");
+        let body = serde_json::json!({});
+        let wrong = fwd.post_leader(2, &base, &body).await;
+        assert!(
+            wrong.is_err(),
+            "a certificate for member 9 must not answer as member 2"
+        );
+        let right = fwd.post_leader(9, &base, &body).await;
+        assert!(
+            right.is_ok(),
+            "the same certificate answers as member 9: {right:?}"
+        );
     }
 }

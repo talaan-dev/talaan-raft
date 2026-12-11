@@ -33,6 +33,8 @@ async fn write_through_follower(
                 raft_url: url,
                 ldap_url: format!("ldap://n{}:389", i + 1),
                 api_url: String::new(),
+
+                spki: None,
             },
         );
         listeners.push(l);

@@ -1290,6 +1290,8 @@ mod install_tests {
             raft_url: String::new(),
             ldap_url: String::new(),
             api_url: String::new(),
+
+            spki: None,
         };
         let cfg = |voters: Vec<BTreeSet<u64>>, nodes: &[u64]| {
             StoredMembershipOf::<TypeConfig>::new(
@@ -1328,6 +1330,8 @@ mod install_tests {
             raft_url: String::new(),
             ldap_url: String::new(),
             api_url: String::new(),
+
+            spki: None,
         };
         let nodes = |ids: &[u64]| {
             ids.iter()
@@ -1856,7 +1860,65 @@ mod gate_tests {
             raft_url: "local://x".into(),
             ldap_url: "ldap://x:389".into(),
             api_url: String::new(),
+
+            spki: None,
         }
+    }
+
+    /// A bound key survives the persisted state: the `Applied` record keeps each member's pin through a
+    /// store reopen. This writes the record directly (it does not run `finish_install`, which a snapshot
+    /// install would call); the install-to-gate path is not covered here (see the notes).
+    #[tokio::test]
+    async fn a_bound_key_survives_the_persisted_state() {
+        let t = tempfile::tempdir().unwrap();
+        let access = Arc::new(Access::new(1));
+        access.set_release("0.7.0", "0.7.0");
+        let pin = "sha256/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string();
+        let bound = Member {
+            spki: Some(pin.clone()),
+            ..member()
+        };
+        let membership = StoredMembershipOf::<TypeConfig>::new(
+            None,
+            Membership::new(
+                vec![BTreeSet::from([1])],
+                BTreeMap::from([(1, member()), (2, bound)]),
+            )
+            .unwrap(),
+        );
+        let applied = Applied {
+            log_id: None,
+            membership,
+            head: 0,
+            revoked: BTreeSet::new(),
+            removed: BTreeSet::new(),
+        };
+        let store = || talaan_store_redb::RedbStore::open(&t.path().join("talaan.redb")).unwrap();
+        let d = || {
+            Arc::new(
+                Directory::new(Arc::new(store()), vec![], "dc=x", "cn=admin,dc=x", "pw").unwrap(),
+            )
+        };
+        {
+            let (_log, sm) =
+                open(&t.path().join("raft.redb"), d(), 1, access.clone(), None).unwrap();
+            put_meta(&sm.db, "applied", &applied).unwrap();
+        }
+        let (_log, sm) = open(&t.path().join("raft.redb"), d(), 1, access.clone(), None).unwrap();
+        let back: Applied = get_meta(&sm.db, "applied").unwrap().unwrap();
+        assert_eq!(
+            back.membership
+                .membership()
+                .get_node(&2)
+                .unwrap()
+                .spki
+                .as_deref(),
+            Some(pin.as_str())
+        );
+        assert_eq!(
+            back.membership.membership().get_node(&1).unwrap().spki,
+            None
+        );
     }
 
     #[tokio::test]
@@ -2500,6 +2562,8 @@ mod cut_tests {
             raft_url: String::new(),
             ldap_url: String::new(),
             api_url: String::new(),
+
+            spki: None,
         };
         let m = openraft::Membership::<u64, crate::Member>::new(
             vec![voters.iter().copied().collect::<BTreeSet<u64>>()],
@@ -2563,6 +2627,8 @@ mod cut_tests {
                 raft_url: String::new(),
                 ldap_url: String::new(),
                 api_url: String::new(),
+
+                spki: None,
             },
         )]);
         let snap_m =

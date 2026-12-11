@@ -178,6 +178,8 @@ async fn a_pinned_raft_network_refuses_a_root_issued_leaf() {
         raft_url: format!("https://localhost:{port}"),
         ldap_url: String::new(),
         api_url: String::new(),
+
+        spki: None,
     };
     let rpc = VoteRequest::<talaan_raft::TypeConfig> {
         vote: Vote::new(1, 1),
@@ -215,5 +217,76 @@ async fn a_pinned_raft_network_refuses_a_root_issued_leaf() {
     assert!(
         matches!(err, RPCError::Network(_)),
         "with no pins the handshake succeeds: {err:?}"
+    );
+}
+
+/// F6 part 1 (T5): a client that dials member `expected` accepts only a server leaf whose URI SAN names
+/// that member. A certificate for member 9 served at member 2's address is refused, and the same
+/// certificate is accepted for member 9. With no expected id the check is off, as before.
+#[tokio::test]
+async fn a_pinned_client_refuses_a_certificate_for_another_member() {
+    let pki = pki();
+    let port = serve(&pki.pinned_member(9)).await;
+    let pins = [pki.intermediate_pin.clone()];
+    let root = pki.root_pem.as_bytes();
+    let fetch = |expected| {
+        let b = talaan_raft::http::client_builder_pinned_for(root, &pins, None, expected).unwrap();
+        fetches(b, port)
+    };
+    assert!(
+        !fetch(Some(2)).await,
+        "member 9's certificate served as member 2 must be refused"
+    );
+    assert!(
+        fetch(Some(9)).await,
+        "member 9's certificate must be accepted for member 9"
+    );
+    assert!(fetch(None).await, "with no expected id the check is off");
+}
+
+/// T5 through the Raft client: a member dialled at another member's address is refused before any
+/// request is sent. The client built for id 2 is refused; the client for id 9 is not.
+#[tokio::test]
+async fn a_pinned_raft_client_names_the_member_it_dials() {
+    let pki = pki();
+    let port = serve(&pki.pinned_member(9)).await;
+    let member = talaan_raft::Member {
+        raft_url: format!("https://localhost:{port}"),
+        ldap_url: String::new(),
+        api_url: String::new(),
+        spki: None,
+    };
+    let rpc = VoteRequest::<talaan_raft::TypeConfig> {
+        vote: Vote::new(1, 1),
+        last_log_id: None,
+        leadership_transfer_from: None,
+    };
+    let pins = [pki.intermediate_pin.clone()];
+    let mut net = talaan_raft::http::HttpNetwork::with_identity_pinned(
+        String::new(),
+        pki.root_pem.as_bytes(),
+        &pins,
+        None,
+    )
+    .unwrap();
+    let mut as_two = net.new_client(2, &member).await;
+    let err = as_two
+        .vote(rpc.clone(), RPCOption::new(Duration::from_secs(5)))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RPCError::Unreachable(_)) && format!("{err:?}").contains("not member 2's"),
+        "got {err:?}"
+    );
+    let mut as_nine = net.new_client(9, &member).await;
+    let got = as_nine
+        .vote(rpc, RPCOption::new(Duration::from_secs(5)))
+        .await
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(
+        !got.contains("not member"),
+        "the leaf names member 9: {got}"
     );
 }

@@ -63,6 +63,20 @@ restarts and snapshots. What the Raft routes do with it depends on the mode:
   when a member is removed.
 - `Secret`: the routers check only the cluster secret. Rotate the cluster secret when a member is removed.
 
+Each member record can carry the SPKI pin of its certificate (`Member::spki`). In `Certificate` mode
+`add_member` requires it; in `Either` mode an add without a pin is allowed and stays unbound. `Either` is a
+migration mode; use `Certificate` for key-bound membership. A pin that is given is enforced for a certificate
+alone. In `Either`, a request that also carries the cluster secret is admitted whatever the key of its
+certificate. To renew a key, run `rebind_member` first, then restart the member with the new certificate. From
+the rebind until that restart, the member's outgoing Raft messages (with the old certificate) are refused by its
+peers. The Raft and
+forward routes refuse a certificate whose key differs from the record. A key renewal is a `rebind_member`
+(`PUT /raft/members/{id}/spki`, with the cluster secret). Records without a pin are admitted by id alone:
+each such admission is counted by `Access::unbound_admissions()`, and the first one for each id logs a
+warning. Rebind every member after an upgrade.
+An earlier release ignores the pin, so running one drops the binding; rebind again after any downgrade and
+upgrade.
+
 Removals applied by an earlier build are not on the removed list. Once every member runs this release and the version gate passes, run `revoke_member(id)` for each such id. Members running an earlier release do not apply the removed list, so upgrade every member before relying on it.
 
 ## Write forwarding

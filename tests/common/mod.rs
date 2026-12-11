@@ -32,10 +32,24 @@ pub struct Pki {
     members: BTreeMap<u64, Leaf>,
     pub pinned_server: Leaf,
     pub direct_server: Leaf,
+    /// Member leaves issued under the intermediate (chain `[leaf, intermediate]`), with a localhost DNS
+    /// SAN, for the outbound check that a server answers as the member it was dialled for. Ids 2 and 9.
+    pinned_members: BTreeMap<u64, Leaf>,
+    /// A second certificate for member 2 with a new key, issued by the root like `member(2)`: a renewal
+    /// without rebinding, or a duplicate, of the same id.
+    pub duplicate_of_2: Leaf,
 }
 
 impl Pki {
     /// The member leaf for `id` (issued by the root). Ids 1, 2, 3 and 9 exist.
+    /// The chain `[leaf, intermediate]` of the member's pinned-intermediate leaf (see `pinned_members`).
+    pub fn pinned_member(&self, id: u64) -> Leaf {
+        self.pinned_members
+            .get(&id)
+            .unwrap_or_else(|| panic!("no pinned test leaf for member {id}"))
+            .clone()
+    }
+
     pub fn member(&self, id: u64) -> Leaf {
         self.members
             .get(&id)
@@ -89,7 +103,21 @@ fn build() -> Pki {
         key_pem: pinned_leaf.key_pem,
     };
     let direct_server = issue(vec![dns("localhost")], server(), &root_issuer);
+    let pinned_members = [2u64, 9]
+        .into_iter()
+        .map(|id| {
+            let leaf = issue(vec![uri(id), dns("localhost")], server(), &int_issuer);
+            let chain = Leaf {
+                cert_pem: format!("{}{}", leaf.cert_pem, int.pem()),
+                key_pem: leaf.key_pem,
+            };
+            (id, chain)
+        })
+        .collect();
+    let duplicate_of_2 = issue(vec![uri(2)], client(), &root_issuer);
     Pki {
+        pinned_members,
+        duplicate_of_2,
         root_pem: root.pem(),
         intermediate_pem: int.pem(),
         intermediate_pin: talaan_raft::tls::spki_pin(int.der()).unwrap(),

@@ -33,6 +33,8 @@ fn member_entry(id: u64) -> Member {
         raft_url: format!("local://{id}"),
         ldap_url: format!("ldap://n{id}:389"),
         api_url: format!("http://n{id}:8080"),
+
+        spki: None,
     }
 }
 

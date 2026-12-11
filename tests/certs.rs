@@ -167,6 +167,8 @@ fn member_entry(id: u64) -> Member {
         raft_url: format!("local://{id}"),
         ldap_url: format!("ldap://n{id}:389"),
         api_url: format!("http://n{id}:8080"),
+
+        spki: None,
     }
 }
 
@@ -228,6 +230,7 @@ async fn serve_tls(app: axum::Router, expired: bool) -> (SocketAddr, Arc<AtomicU
                     Some(leaf) => {
                         let peer: PeerIdentity = tls::peer_identity(CLUSTER, &leaf).unwrap();
                         let peer = PeerIdentity {
+                            spki: [0; 32],
                             not_after: if expired { 1 } else { peer.not_after },
                             ..peer
                         };
@@ -506,6 +509,8 @@ async fn release_polls_skip_a_revoked_member() {
         raft_url: url,
         ldap_url: "ldap://m7:389".into(),
         api_url: String::new(),
+
+        spki: None,
     };
     raft.add_learner(7, member, false).await.unwrap();
     wait_membership_committed(&raft).await;
@@ -690,6 +695,8 @@ fn https_member(port: u16) -> Member {
         raft_url: format!("https://localhost:{port}"),
         ldap_url: format!("ldap://localhost:{port}"),
         api_url: String::new(),
+
+        spki: None,
     }
 }
 
@@ -783,7 +790,10 @@ async fn two_members_replicate_over_tls_with_certificates_and_no_bearer() {
 
     let add = AddMember {
         id: 2,
-        member: https_member(addr2.port()),
+        member: Member {
+            spki: Some(key_of(&common::pki().member(2).cert_pem).1),
+            ..https_member(addr2.port())
+        },
         voter: true,
     };
     // Member 1 (the founder) presents its certificate: the joiner admits it before it has a membership.
@@ -866,6 +876,7 @@ async fn each_mode_admits_exactly_its_credentials() {
             id += 1;
             admit_learner(&raft, &access, id).await;
             let identity = PeerIdentity {
+                spki: [0; 32],
                 id,
                 not_after: 4_000_000_000,
             };
@@ -989,6 +1000,7 @@ async fn an_expired_or_revoked_identity_is_refused_in_certificate_mode() {
     let ok = serve_plain(
         app(access.clone()),
         Some(PeerIdentity {
+            spki: [0; 32],
             id: 7,
             not_after: 4_000_000_000,
         }),
@@ -1006,6 +1018,7 @@ async fn an_expired_or_revoked_identity_is_refused_in_certificate_mode() {
     let expired = serve_plain(
         app(access.clone()),
         Some(PeerIdentity {
+            spki: [0; 32],
             id: 7,
             not_after: 1,
         }),
@@ -1024,6 +1037,7 @@ async fn an_expired_or_revoked_identity_is_refused_in_certificate_mode() {
     let revoked = serve_plain(
         app(access.clone()),
         Some(PeerIdentity {
+            spki: [0; 32],
             id: 7,
             not_after: 4_000_000_000,
         }),
@@ -1203,10 +1217,12 @@ async fn expired_and_revoked_identities_are_refused_on_every_route_and_mode() {
     let (dir, raft, access) = single_member(tmp.path()).await;
     let http = reqwest::Client::new();
     let expired = PeerIdentity {
+        spki: [0; 32],
         id: 7,
         not_after: 1,
     };
     let valid = PeerIdentity {
+        spki: [0; 32],
         id: 7,
         not_after: 4_000_000_000,
     };
@@ -1756,4 +1772,250 @@ async fn either_mode_admits_a_removed_id_only_with_the_secret() {
         status, 200,
         "a removed id with the cluster secret is admitted in Either"
     );
+}
+
+/// The SPKI digest and pin of a PEM certificate (the first one in `pem`).
+fn key_of(pem: &str) -> ([u8; 32], String) {
+    use sha2::Digest;
+    use x509_parser::prelude::{FromDer, X509Certificate};
+    let der = CertificateDer::from_pem_slice(pem.as_bytes()).unwrap();
+    let (_, cert) = X509Certificate::from_der(der.as_ref()).unwrap();
+    let digest: [u8; 32] = sha2::Sha256::digest(cert.public_key().raw).into();
+    let pin = tls::spki_pin(der.as_ref()).unwrap();
+    (digest, pin)
+}
+
+/// F6 part 2 (T16): once member 2 is added with the pin of its certificate, a second certificate for id 2
+/// (same URI SAN, another key) is refused on every Raft route, and the bound certificate is not. The
+/// refusal happens in the gate, before any handler (so for vote, prevote, append, snapshot and forward).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_duplicate_certificate_for_an_added_id_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, raft, access) = single_member(tmp.path()).await;
+    let bound = common::pki().member(2);
+    let duplicate = common::pki().duplicate_of_2.clone();
+    let (bound_key, pin) = key_of(&bound.cert_pem);
+    let (dup_key, dup_pin) = key_of(&duplicate.cert_pem);
+    assert_ne!(pin, dup_pin, "the duplicate must hold another key");
+    let entry = Member {
+        raft_url: "local://2".into(),
+        ldap_url: "ldap://n2:389".into(),
+        api_url: "http://n2:8080".into(),
+        spki: Some(pin),
+    };
+    // A non-blocking learner add: add_member's blocking catch-up needs a reachable member 2.
+    raft.add_learner(2, entry, false).await.unwrap();
+    wait_membership_committed(&raft).await;
+    within(async {
+        while !access.admits_forward(2) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let http = reqwest::Client::new();
+    let protocol = |path: &str| {
+        [
+            "/raft/append",
+            "/raft/vote",
+            "/raft/prevote",
+            "/raft/snapshot",
+            "/raft/forward",
+        ]
+        .contains(&path)
+    };
+    for (label, key, want_refused) in [("bound", bound_key, false), ("duplicate", dup_key, true)] {
+        let peer = PeerIdentity {
+            id: 2,
+            not_after: 4_000_000_000,
+            spki: key,
+        };
+        let addr = serve_plain(
+            raft_app(&raft, &dir, &access, Auth::Certificate),
+            Some(peer),
+        )
+        .await;
+        for (method, path, body) in every_raft_route().into_iter().filter(|r| protocol(r.1)) {
+            let mut r = http.request(method.clone(), format!("http://{addr}{path}"));
+            if body {
+                r = r.body("{}");
+            }
+            let got = r.send().await.unwrap().status();
+            assert_eq!(
+                got == StatusCode::FORBIDDEN,
+                want_refused,
+                "{label} certificate, {method} {path}: got {got}"
+            );
+        }
+    }
+}
+
+/// Rebinding (`rebind_member`, the renewal path): after a rebind to a new key's pin commits, the new key is
+/// the one admitted for id 2 and the old key no longer is. A removed id cannot be rebound (the removed set
+/// never clears), so its rebind is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rebind_moves_the_key_and_a_removed_id_cannot_be_rebound() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (_dir, raft, access) = single_member(tmp.path()).await;
+    let old = common::pki().member(2);
+    let new = common::pki().duplicate_of_2.clone();
+    let (old_key, old_pin) = key_of(&old.cert_pem);
+    let (new_key, new_pin) = key_of(&new.cert_pem);
+    let entry = Member {
+        raft_url: "local://2".into(),
+        ldap_url: "ldap://n2:389".into(),
+        api_url: "http://n2:8080".into(),
+        spki: Some(old_pin),
+    };
+    raft.add_learner(2, entry, false).await.unwrap();
+    wait_membership_committed(&raft).await;
+    assert!(access.key_matches(2, &old_key));
+    talaan_raft::rebind_member(&raft, &access, 2, new_pin.clone())
+        .await
+        .unwrap();
+    within(async {
+        while pin_of(&raft, 2).as_deref() != Some(new_pin.as_str()) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        access.key_matches(2, &new_key),
+        "the new key is admitted after the rebind"
+    );
+    assert!(
+        !access.key_matches(2, &old_key),
+        "the old key must be refused after the rebind"
+    );
+
+    talaan_raft::remove_member(&raft, 2).await.unwrap();
+    within(async {
+        while !access.is_removed(2) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let err = talaan_raft::rebind_member(&raft, &access, 2, new_pin)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MemberError::Refused(_)), "got {err:?}");
+}
+
+/// The SPKI pin the effective membership holds for member `id`.
+fn pin_of(raft: &TalaanRaft, id: u64) -> Option<String> {
+    let m = raft.metrics();
+    let m = WatchReceiver::borrow_watched(&m);
+    m.membership_config
+        .membership()
+        .get_node(&id)
+        .and_then(|n| n.spki.clone())
+}
+
+/// In `Certificate` mode `add_member` refuses an id with no key pin, and checks it after the release
+/// gate (so a member with no release is still refused for that reason). The router sets the mode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn add_member_in_certificate_mode_needs_a_key_pin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, raft, access) = single_member(tmp.path()).await;
+    let _router = raft_app(&raft, &dir, &access, Auth::Certificate);
+    assert!(access.certificate_only());
+    let unpinned = Member {
+        raft_url: "https://localhost:9".into(),
+        ldap_url: "ldap://n2:389".into(),
+        api_url: String::new(),
+        spki: None,
+    };
+    let err = talaan_raft::add_member(&raft, &access, 2, unpinned.clone(), false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, MemberError::Refused(m) if m.contains("no release")),
+        "no release is refused first: {err:?}"
+    );
+    access.observe_release(2, Some("0.7.0".into()));
+    let err = talaan_raft::add_member(&raft, &access, 2, unpinned, false)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, MemberError::Refused(m) if m.contains("key pin")),
+        "an unpinned add is refused in certificate mode: {err:?}"
+    );
+}
+
+/// `Either` is not `Certificate`: an add without a pin is not refused for the missing pin (it stays
+/// unbound, warned and counted). The add blocks on the joiner's catch-up, so only the refusal is checked,
+/// within a short window. The bearer path is unchanged: the existing `each_mode_admits_exactly_its_credentials`
+/// covers it per mode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn either_mode_add_without_a_pin_is_not_refused_for_the_pin() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, raft, access) = single_member(tmp.path()).await;
+    let _router = raft_app(&raft, &dir, &access, Auth::Either);
+    assert!(!access.certificate_only());
+    access.observe_release(2, Some("0.7.0".into()));
+    let unpinned = Member {
+        raft_url: "https://localhost:9".into(),
+        ldap_url: "ldap://n2:389".into(),
+        api_url: String::new(),
+        spki: None,
+    };
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(3),
+        talaan_raft::add_member(&raft, &access, 2, unpinned, false),
+    )
+    .await;
+    if let Ok(Err(MemberError::Refused(m))) = &outcome {
+        assert!(!m.contains("key pin"), "Either must not require a pin: {m}");
+    }
+}
+
+/// In `Either` a key is optional, but a pin that is given is still enforced. A bound
+/// id refuses another key on the Raft routes, and admits its own key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn either_mode_still_enforces_a_pin_it_is_given() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, raft, access) = single_member(tmp.path()).await;
+    let bound = common::pki().member(2);
+    let other = common::pki().duplicate_of_2.clone();
+    let (bound_key, pin) = key_of(&bound.cert_pem);
+    let (other_key, _) = key_of(&other.cert_pem);
+    raft.add_learner(
+        2,
+        Member {
+            raft_url: "local://2".into(),
+            ldap_url: "ldap://n2:389".into(),
+            api_url: "http://n2:8080".into(),
+            spki: Some(pin),
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    wait_membership_committed(&raft).await;
+    within(async {
+        while pin_of(&raft, 2).is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let http = reqwest::Client::new();
+    for (label, key, refused) in [("bound", bound_key, false), ("other", other_key, true)] {
+        let peer = PeerIdentity {
+            id: 2,
+            not_after: 4_000_000_000,
+            spki: key,
+        };
+        let addr = serve_plain(raft_app(&raft, &dir, &access, Auth::Either), Some(peer)).await;
+        let got = http
+            .post(format!("http://{addr}/raft/vote"))
+            .body("{}")
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(
+            got == StatusCode::FORBIDDEN,
+            refused,
+            "{label} key in Either mode: got {got}"
+        );
+    }
 }

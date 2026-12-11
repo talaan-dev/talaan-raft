@@ -21,6 +21,8 @@ fn member(id: u64) -> Member {
         raft_url: format!("local://{id}"),
         ldap_url: format!("ldap://n{id}:389"),
         api_url: format!("http://n{id}:8080"),
+
+        spki: None,
     }
 }
 
@@ -233,6 +235,8 @@ async fn over_http_a_late_member_catches_up_from_a_snapshot() {
                 raft_url: url,
                 ldap_url: format!("ldap://n{id}:389"),
                 api_url: String::new(),
+
+                spki: None,
             },
         );
         nodes.push(Node { id, dir, raft });

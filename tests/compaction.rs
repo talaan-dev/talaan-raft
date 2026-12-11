@@ -63,6 +63,8 @@ async fn start(
                 raft_url: "local://1".into(),
                 ldap_url: "ldap://n1:389".into(),
                 api_url: String::new(),
+
+                spki: None,
             },
         )]))
         .await
