@@ -260,6 +260,11 @@ struct Installing {
 #[cfg(test)]
 static FAIL_AFTER_IMPORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Test hook: every lib test that calls `install` holds this turn, so `FAIL_AFTER_IMPORT` is only ever
+/// seen by the test that set it.
+#[cfg(test)]
+static INSTALL_TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// The snapshot body. Format 1 is the 0.7.1 shape, byte for byte: no `format` or `revoked` key.
 /// Format 2 is written only once a Revoke has committed (and the version gate passed).
 #[derive(Serialize, Deserialize)]
@@ -1235,12 +1240,9 @@ mod install_tests {
     //! the snapshot in, `recover` records it; with none of it, it forgets the install; with part
     //! of it (a store that can't import atomically), it refuses to start and says what to do.
     use super::*;
+    use std::sync::Arc;
     use std::sync::atomic::Ordering;
-    use std::sync::{Arc, Mutex};
     use talaan_core::{Entry, Principal};
-
-    /// `FAIL_AFTER_IMPORT` is process-wide: these tests take turns.
-    static SERIAL: Mutex<()> = Mutex::new(());
 
     fn dir(path: &Path) -> Arc<Directory> {
         let store = talaan_store_redb::RedbStore::open(&path.join("talaan.redb")).unwrap();
@@ -1368,9 +1370,9 @@ mod install_tests {
 
     #[test]
     fn an_installed_snapshot_carries_the_removed_set_across_a_restart() {
+        let _turn = INSTALL_TURN.lock().unwrap_or_else(|e| e.into_inner());
         // A member that installs a snapshot taken after a removal refuses the removed id, and still
         // does after a restart: the set is in the body and is written with the applied record.
-        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let t = tempfile::tempdir().unwrap();
         let access = Arc::new(Access::new(1));
         let (log, sm) = open(
@@ -1409,7 +1411,7 @@ mod install_tests {
     fn a_failed_install_after_import_does_not_block_later_builds() {
         // The injected stop leaves the marker for restart recovery. The process goes on, so a build
         // must not defer on that marker until the next restart.
-        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _turn = INSTALL_TURN.lock().unwrap_or_else(|e| e.into_inner());
         let t = tempfile::tempdir().unwrap();
         let d = dir(t.path());
         let (_, sm) = open(
@@ -1441,7 +1443,7 @@ mod install_tests {
 
     #[test]
     fn stopped_after_the_events_went_in_the_install_is_finished_at_restart() {
-        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _turn = INSTALL_TURN.lock().unwrap_or_else(|e| e.into_inner());
         let t = tempfile::tempdir().unwrap();
         let d = dir(t.path());
         let (_, sm) = open(
@@ -1479,7 +1481,7 @@ mod install_tests {
 
     #[test]
     fn a_batch_the_store_refuses_leaves_a_clean_restart_or_a_clear_refusal() {
-        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _turn = INSTALL_TURN.lock().unwrap_or_else(|e| e.into_inner());
         let t = tempfile::tempdir().unwrap();
         let d = dir(t.path());
         let (_, sm) = open(
@@ -1523,7 +1525,7 @@ mod install_tests {
     /// never leaves a partial directory, so the refusal needs one made by hand).
     #[test]
     fn recover_forgets_finishes_or_refuses_an_interrupted_install() {
-        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _turn = INSTALL_TURN.lock().unwrap_or_else(|e| e.into_inner());
         let (head, evs) = snapshot();
         let mark = |sm: &StateMachine, from, target| {
             put_meta(
@@ -1621,7 +1623,7 @@ mod install_tests {
     /// A snapshot whose events stop short of its head (or skip one) isn't installed at all.
     #[test]
     fn a_short_or_gapped_snapshot_is_refused_and_leaves_nothing() {
-        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _turn = INSTALL_TURN.lock().unwrap_or_else(|e| e.into_inner());
         let (head, evs) = snapshot();
         for bad in [
             evs[..evs.len() - 1].to_vec(),
@@ -1648,7 +1650,7 @@ mod install_tests {
 
     #[test]
     fn a_normal_install_leaves_no_marker() {
-        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _turn = INSTALL_TURN.lock().unwrap_or_else(|e| e.into_inner());
         let t = tempfile::tempdir().unwrap();
         let d = dir(t.path());
         let (_, sm) = open(
@@ -2084,6 +2086,7 @@ mod cut_tests {
 
     #[test]
     fn a_format_three_install_matches_the_leader() {
+        let _turn = INSTALL_TURN.lock().unwrap_or_else(|e| e.into_inner());
         let evs = history(40);
         let head = evs.len() as u64;
         for cut in [1, 6, 17, head, head + 1] {
@@ -2147,6 +2150,7 @@ mod cut_tests {
 
     #[test]
     fn a_member_refuses_a_snapshot_its_state_cannot_take() {
+        let _turn = INSTALL_TURN.lock().unwrap_or_else(|e| e.into_inner());
         let evs = history(30);
         let head = evs.len() as u64;
         let t = tempfile::tempdir().unwrap();
@@ -2232,6 +2236,7 @@ mod cut_tests {
 
     #[test]
     fn a_step_that_moves_nothing_is_an_error_not_a_hang() {
+        let _turn = INSTALL_TURN.lock().unwrap_or_else(|e| e.into_inner());
         let evs = history(20);
         let head = evs.len() as u64;
         let t = tempfile::tempdir().unwrap();
@@ -2338,6 +2343,7 @@ mod cut_tests {
 
     #[test]
     fn a_snapshot_built_after_a_removal_carries_it_to_the_installer() {
+        let _turn = INSTALL_TURN.lock().unwrap_or_else(|e| e.into_inner());
         // No Revoke anywhere: the leader only dropped member 3. Its built snapshot must carry the set
         // (format 2 uncut, format 3 when cut), and a member that installs it refuses 3 too.
         for cut in [0, 3] {
@@ -2640,7 +2646,10 @@ mod cut_tests {
             last_membership: StoredMembershipOf::<TypeConfig>::new(Some(log), snap_m),
         };
         let body = encode(0, 2, 0, &BTreeSet::new(), &BTreeSet::from([5]), Vec::new()).unwrap();
-        sm.install(meta, Cursor::new(body)).unwrap();
+        {
+            let _turn = INSTALL_TURN.lock().unwrap_or_else(|e| e.into_inner());
+            sm.install(meta, Cursor::new(body)).unwrap();
+        }
         assert!(access.is_removed(3), "the local removed id is kept");
         assert!(access.is_removed(5), "the snapshot's removed id is taken");
         assert!(
@@ -2853,6 +2862,7 @@ mod cut_tests {
 
     #[test]
     fn a_cut_member_refuses_the_071_body_it_cannot_represent() {
+        let _turn = INSTALL_TURN.lock().unwrap_or_else(|e| e.into_inner());
         // The real 0.7.1 snapshot body (format 1, no cut). A member whose history was cut cannot
         // take it: installing would bring back the rows the cut removed.
         let t = tempfile::tempdir().unwrap();
@@ -2868,6 +2878,7 @@ mod cut_tests {
 
     #[test]
     fn a_cut_member_refuses_a_format_two_snapshot_too() {
+        let _turn = INSTALL_TURN.lock().unwrap_or_else(|e| e.into_inner());
         // Format 2 (a revoked set, no cut) is refused for the same reason as format 1: the member's
         // history below the cut is gone, so the snapshot cannot describe it.
         let evs = history(12);
@@ -2960,6 +2971,7 @@ mod cut_tests {
 
     #[test]
     fn a_build_beside_a_far_behind_install_waits_and_stays_consistent() {
+        let _turn = INSTALL_TURN.lock().unwrap_or_else(|e| e.into_inner());
         // Leader: 2500 events, cut at 2100 (three windows). Follower: empty, installs the snapshot
         // while a builder runs on the same state machine. Both must finish, with the install's lock
         // hold time printed for the record.
