@@ -8,7 +8,8 @@ All notable changes to this project are documented here. The format follows
 
 ### Changed
 - `add_member` and `rebind_member`: leadership lost while the change waits for its read barrier is now
-  `NotLeader` (409, with the new leader when known), so the caller retries on the new leader. It was `Refused`
+  `NotLeader` (409, with a leader hint when one is known; during a leadership transfer the hint is the target, which may not
+  lead yet), so the caller retries on the new leader. It was `Refused`
   (422). A barrier that times out is still `Refused`.
 - Outbound Raft and forward clients with pinned member intermediates (`http::client_builder_pinned_for`,
   `HttpNetwork::with_identity_pinned`, `HttpForwarder::with_identity_pinned`) now check that the server

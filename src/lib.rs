@@ -998,6 +998,30 @@ mod barrier_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn an_unknown_leader_during_the_barrier_is_not_leader_without_a_hint() {
+        let lost: Barrier = Err(RaftError::APIError(LinearizableReadError::ForwardToLeader(
+            ForwardToLeader::empty(),
+        )));
+        let got = barrier_outcome(async { lost }, Duration::from_secs(10)).await;
+        assert_eq!(got, Err(MemberError::NotLeader(None)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_quorum_during_the_barrier_is_refused() {
+        let quorum: Barrier = Err(RaftError::APIError(LinearizableReadError::QuorumNotEnough(
+            openraft::errors::QuorumNotEnough {
+                cluster: "{1, 2, 3}".into(),
+                got: [1].into(),
+            },
+        )));
+        let got = barrier_outcome(async { quorum }, Duration::from_secs(10)).await;
+        assert!(
+            matches!(&got, Err(MemberError::Refused(m)) if m.starts_with("no linearizable read")),
+            "{got:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_barrier_that_never_settles_is_refused_at_the_bound() {
         // Paused time: the 10 s bound elapses at once, so no real sleep is needed.
         let started = tokio::time::Instant::now();
