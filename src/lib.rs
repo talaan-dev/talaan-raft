@@ -377,9 +377,7 @@ impl Cluster {
         let _one = MEMBERSHIP.lock().await;
         ensure_leader(raft)?;
         // ReadIndex, never a relaxed read: the scan point below must include every committed window.
-        raft.ensure_linearizable(openraft::raft::ReadPolicy::ReadIndex)
-            .await
-            .map_err(|e| MemberError::Refused(format!("no linearizable read: {e}")))?;
+        read_barrier(raft).await?;
         let (effective, committed) = {
             let m = raft.metrics();
             let m = m.borrow_watched();
