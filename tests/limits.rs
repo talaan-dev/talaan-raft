@@ -100,6 +100,16 @@ async fn no_secret_is_refused_before_the_body_is_read() {
     );
 }
 
+/// Whether an oversize send was refused. The member may answer 413 and close while the client is
+/// still sending the body; then the send fails with a reset or broken pipe, which is the same
+/// refusal. A connect failure is not a refusal.
+fn refused(r: Result<reqwest::Response, reqwest::Error>) -> bool {
+    match r {
+        Ok(resp) => resp.status() == reqwest::StatusCode::PAYLOAD_TOO_LARGE,
+        Err(e) => e.is_request() && !e.is_connect(),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_route_has_its_own_size_limit() {
     let tmp = tempfile::tempdir().unwrap();
@@ -122,35 +132,19 @@ async fn each_route_has_its_own_size_limit() {
             .body(vec![b' '; n])
             .send()
     };
-    let too_large = reqwest::StatusCode::PAYLOAD_TOO_LARGE;
     // Forwarded writes: 4 MiB.
-    assert_eq!(
-        post("/raft/forward", 5 * 1024 * 1024)
-            .await
-            .unwrap()
-            .status(),
-        too_large
-    );
+    assert!(refused(post("/raft/forward", 5 * 1024 * 1024).await));
     assert_ne!(
         post("/raft/forward", 1024).await.unwrap().status(),
-        too_large
+        reqwest::StatusCode::PAYLOAD_TOO_LARGE
     );
     // Votes and membership: 1 MiB.
-    assert_eq!(
-        post("/raft/vote", 2 * 1024 * 1024).await.unwrap().status(),
-        too_large
-    );
+    assert!(refused(post("/raft/vote", 2 * 1024 * 1024).await));
     // Snapshots and AppendEntries: the configured limit (2 MiB here).
-    assert_eq!(
-        post("/raft/snapshot", 3 * 1024 * 1024)
-            .await
-            .unwrap()
-            .status(),
-        too_large
-    );
+    assert!(refused(post("/raft/snapshot", 3 * 1024 * 1024).await));
     assert_ne!(
         post("/raft/snapshot", 1536 * 1024).await.unwrap().status(),
-        too_large,
+        reqwest::StatusCode::PAYLOAD_TOO_LARGE,
         "under the snapshot limit, though over the small one"
     );
 }
