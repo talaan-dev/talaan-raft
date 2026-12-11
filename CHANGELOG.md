@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-12
+
 ### Changed
 - `Cluster::compact`: leadership lost during its read barrier is now `MemberError::NotLeader` (with the leader when known),
   as `add_member` answers. The barrier is now bounded at 10 s; one that does not settle in time or loses quorum
