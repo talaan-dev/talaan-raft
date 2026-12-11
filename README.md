@@ -137,7 +137,7 @@ and a member without one halts when it applies a Compact entry. `compact` is ref
 uncommitted or the version gate does not pass.
 
 A snapshot carries the cut. Snapshot format 3 holds `compacted_before`, the revoked set and the kept events under
-`kept`. A 0.7.1 member refuses format 3 rather than install it without the cut, and a member whose history was
+`kept`. A member running talaan 0.7.1 refuses format 3 rather than install it without the cut, and a member whose history was
 compacted refuses formats 1 and 2. Built for talaan 0.8.0.
 
 ## From an existing server
