@@ -109,6 +109,11 @@ All notable changes to this project are documented here. The format follows
 - An empty cluster secret sends no `Authorization` header (`HttpNetwork`, `HttpForwarder`), for members that
   authenticate by certificate only. The routers still refuse a missing or empty bearer in `Secret` mode.
 
+### Fixed
+- `POST /raft/members` and `PUT /raft/members/{id}` refuse a `local://` raft URL with 400 in secret mode (the
+  certificate modes already refuse it with 422 at the URL check). The in-process API still accepts `local://`
+  unless https-only is on.
+
 ## [0.6.0] - 2026-12-05
 
 ### Changed

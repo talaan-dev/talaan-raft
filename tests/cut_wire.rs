@@ -2,11 +2,14 @@
 //! run, and later cuts reach it through its log; a member without a compactor halts on a Compact
 //! instead of keeping history, and `add_member` refuses it once the history is cut.
 
+use axum::extract::State;
+use axum::response::IntoResponse;
 use openraft::rt::WatchReceiver;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use talaan_core::{Directory, Entry, EntryStore, Principal};
 use talaan_raft::{Cluster, Compact, Compactor, Member, TalaanRaft, http::HttpNetwork};
@@ -83,6 +86,18 @@ async fn node(id: u64, data: &Path, with_cut: bool) -> Node {
 /// A node that snapshots every `every` entries. The log keeps `every / 10` of them: below 10, it
 /// keeps none, so a snapshot purges the whole log.
 async fn node_every(id: u64, data: &Path, with_cut: bool, every: u64) -> Node {
+    node_gated(id, data, with_cut, every, None).await
+}
+
+/// `node_every`, and with a `gate`: while it is closed, the Raft routes answer 503, so the leader
+/// cannot replicate to this member (see `closed_to_raft`).
+async fn node_gated(
+    id: u64,
+    data: &Path,
+    with_cut: bool,
+    every: u64,
+    gate: Option<Arc<AtomicBool>>,
+) -> Node {
     std::fs::create_dir_all(data).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -110,6 +125,10 @@ async fn node_every(id: u64, data: &Path, with_cut: bool, every: u64) -> Node {
         .await
         .unwrap();
     let app = talaan_raft::http::router(raft.clone(), SECRET.into(), cl.access());
+    let app = match gate {
+        Some(open) => app.layer(axum::middleware::from_fn_with_state(open, closed_to_raft)),
+        None => app,
+    };
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     REGISTRY.lock().unwrap().push((id, raft.clone()));
     Node {
@@ -215,6 +234,59 @@ async fn wait_count(n: &Node, want: usize) {
     }
 }
 
+/// Wait until the leader's log is purged (its snapshot has been built and its entries dropped).
+async fn until_purged(n: &Node) {
+    let t = Instant::now();
+    while n.raft.metrics().borrow_watched().purged.is_none() {
+        assert!(
+            t.elapsed() < Duration::from_secs(60),
+            "the leader never purged its log"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Wait until `n` reports an installed snapshot. Its metrics update after the install writes the
+/// cut, so this is read after `wait_cut`, not in the same step.
+async fn wait_snapshot(n: &Node) {
+    let t = Instant::now();
+    while n.raft.metrics().borrow_watched().snapshot.is_none() {
+        assert!(
+            t.elapsed() < Duration::from_secs(60),
+            "the joiner never took a snapshot"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Wait until `n` has applied a cut of `want`: its users can arrive before the Compact entry does.
+async fn wait_cut(n: &Node, want: u64) {
+    let t = Instant::now();
+    while n.store.compacted_scanned().unwrap() != want {
+        assert!(
+            t.elapsed() < Duration::from_secs(60),
+            "the member's cut is {}, not {want}",
+            n.store.compacted_scanned().unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// While `open` is false, the Raft routes answer 503: the leader can build and purge but cannot
+/// replicate to this member. The membership poll (`/raft/release`, `/raft/compaction`) stays open.
+async fn closed_to_raft(
+    State(open): State<Arc<AtomicBool>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let path = req.uri().path();
+    let poll = matches!(path, "/raft/release" | "/raft/compaction");
+    if !open.load(Ordering::SeqCst) && path.starts_with("/raft/") && !poll {
+        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    next.run(req).await
+}
+
 /// The member's kept events, as a comparable value.
 fn kept(s: &RedbStore) -> String {
     format!("{:?}", s.events_after(0, usize::MAX).unwrap())
@@ -236,18 +308,25 @@ async fn a_far_behind_member_takes_the_cut_and_follows_later_cuts() {
             cut_all(&a).await;
             assert!(a.store.compacted_scanned().unwrap() > 0, "the leader cut");
 
-            // Member 2 joins far behind: it has nothing, and the leader's log is long purged.
-            let b = node(2, &t2.path().join("b"), true).await;
+            // Member 2 joins far behind: it has nothing. Its Raft routes are closed until the leader
+            // has purged its log, so the leader can only send it the cut snapshot, and the build is
+            // judged with member 2 in the membership (its release and compactor are polled first).
+            let gate = Arc::new(AtomicBool::new(false));
+            let b = node_gated(2, &t2.path().join("b"), true, 50, Some(gate.clone())).await;
             a.raft.add_learner(2, member(&b, 2), false).await.unwrap();
-            // The cut snapshot needs member 2's release and compactor, so poll before the next build.
             poll(&a).await;
             a.raft.trigger().snapshot().await.expect("trigger snapshot");
+            until_purged(&a).await;
+            gate.store(true, Ordering::SeqCst);
             wait_count(&b, 300).await;
+            // The users arrive before the cut is applied: wait for the joiner's cut itself.
+            wait_cut(&b, a.store.compacted_scanned().unwrap()).await;
             assert_eq!(
                 b.store.compacted_scanned().unwrap(),
                 a.store.compacted_scanned().unwrap(),
                 "the joiner holds the same cut"
             );
+            wait_snapshot(&b).await;
 
             // Later cuts reach the joiner through its own log (Compact entries it applies).
             fill(&a, 300, 50).await;

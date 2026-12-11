@@ -380,6 +380,22 @@ async fn compaction(State(s): State<Arc<Srv>>) -> Json<bool> {
     Json(s.access.compacts())
 }
 
+/// The member URL check for the HTTP membership routes: `check_member`, then the refusal of
+/// `local://`, which is the in-process test network and is never admitted over HTTP. `Some` is the
+/// response to send instead of acting.
+fn refuse_http_member(m: &Member, https_only: bool) -> Option<Response> {
+    if let Err(e) = crate::check_member(m, https_only) {
+        return Some(membership(Err::<crate::Status, _>(e)));
+    }
+    m.raft_url.starts_with("local://").then(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "raft_url \"local://\" is the in-process test network and is refused over HTTP",
+        )
+            .into_response()
+    })
+}
+
 async fn add_member(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
     let b: AddMember = match parse(&body) {
         Ok(b) => b,
@@ -387,8 +403,8 @@ async fn add_member(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
     };
     // The joiner's URL is checked before anything is sent to it. Its release is read before it can
     // join (design 2.11); a joiner that cannot be asked counts as old, and the add is refused.
-    if let Err(e) = crate::check_member(&b.member, s.access.https_only()) {
-        return membership(Err::<crate::Status, _>(e));
+    if let Some(r) = refuse_http_member(&b.member, s.access.https_only()) {
+        return r;
     }
     let release = crate::fetch_release(&s.client, &b.member.raft_url).await;
     s.access.observe_release(b.id, release);
@@ -414,6 +430,9 @@ async fn set_addresses(
         Ok(m) => m,
         Err(r) => return r,
     };
+    if let Some(r) = refuse_http_member(&m, s.access.https_only()) {
+        return r;
+    }
     membership(crate::set_addresses(&s.raft, &s.access, id, m).await)
 }
 
