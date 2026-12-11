@@ -361,12 +361,13 @@ impl Cluster {
         leader(self.shared.raft.get()?).map(|(_, m)| m)
     }
 
-    /// One compaction window toward `before` (design 7): the cut is `min(before, head + 1,
+    /// One compaction window toward `before` : the cut is `min(before, head + 1,
     /// scanned + COMPACT_WINDOW)`, picked here and written into the entry, so members do not
     /// compute it. Run on the leader: on another member, or when leadership is lost during the
     /// read barrier, it returns `NotLeader` with the leader when known. Refused (not an error in
     /// the cluster) while a membership change is uncommitted, while the version gate does not
-    /// pass, or when the read barrier does not settle within 10 s. Call again until `done`.
+    /// pass, or when the read barrier loses quorum or does not settle within 10 s. Call again
+    /// until `done`.
     pub async fn compact(&self, before: u64) -> Result<CompactStep, MemberError> {
         let raft = self
             .raft()
