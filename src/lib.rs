@@ -702,10 +702,30 @@ pub async fn add_member(
 /// Bounded (as a write is, 10s): the MEMBERSHIP lock is held across this wait.
 async fn read_barrier(raft: &TalaanRaft) -> Result<(), MemberError> {
     let barrier = raft.ensure_linearizable(openraft::raft::ReadPolicy::ReadIndex);
-    match tokio::time::timeout(std::time::Duration::from_secs(10), barrier).await {
-        Ok(read) => read
-            .map(|_| ())
-            .map_err(|e| MemberError::Refused(format!("no linearizable read: {e}"))),
+    barrier_outcome(barrier, std::time::Duration::from_secs(10)).await
+}
+
+/// The outcome of a read barrier bounded by `bound`. Leadership lost during it is a `NotLeader` (409),
+/// as a write's is, so the caller retries on the new leader. A timeout stays a refusal: it does not
+/// show that leadership changed.
+async fn barrier_outcome<T, F>(barrier: F, bound: std::time::Duration) -> Result<(), MemberError>
+where
+    F: std::future::Future<
+            Output = Result<
+                T,
+                openraft::errors::RaftError<
+                    TypeConfig,
+                    openraft::errors::LinearizableReadError<TypeConfig>,
+                >,
+            >,
+        >,
+{
+    match tokio::time::timeout(bound, barrier).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => match e.forward_to_leader() {
+            Some(f) => Err(MemberError::NotLeader(f.leader_node.clone())),
+            None => Err(MemberError::Refused(format!("no linearizable read: {e}"))),
+        },
         Err(_) => Err(MemberError::Refused(
             "the leader has not applied its commit index in time; retry".into(),
         )),
@@ -949,6 +969,68 @@ impl Consensus for RaftConsensus {
                 "no majority confirmed the write in time; it may still be applied".into(),
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod barrier_tests {
+    use super::*;
+    use openraft::errors::{ForwardToLeader, LinearizableReadError, RaftError};
+
+    type Barrier = Result<(), RaftError<TypeConfig, LinearizableReadError<TypeConfig>>>;
+
+    fn member(id: u64) -> Member {
+        Member {
+            raft_url: format!("local://{id}"),
+            ldap_url: format!("ldap://n{id}:389"),
+            api_url: String::new(),
+            spki: None,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn leadership_lost_during_the_barrier_is_not_leader() {
+        let lost: Barrier = Err(RaftError::APIError(LinearizableReadError::ForwardToLeader(
+            ForwardToLeader::new(2, member(2)),
+        )));
+        let got = barrier_outcome(async { lost }, Duration::from_secs(10)).await;
+        assert_eq!(got, Err(MemberError::NotLeader(Some(member(2)))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unknown_leader_during_the_barrier_is_not_leader_without_a_hint() {
+        let lost: Barrier = Err(RaftError::APIError(LinearizableReadError::ForwardToLeader(
+            ForwardToLeader::empty(),
+        )));
+        let got = barrier_outcome(async { lost }, Duration::from_secs(10)).await;
+        assert_eq!(got, Err(MemberError::NotLeader(None)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lost_quorum_during_the_barrier_is_refused() {
+        let quorum: Barrier = Err(RaftError::APIError(LinearizableReadError::QuorumNotEnough(
+            openraft::errors::QuorumNotEnough {
+                cluster: "{1, 2, 3}".into(),
+                got: [1].into(),
+            },
+        )));
+        let got = barrier_outcome(async { quorum }, Duration::from_secs(10)).await;
+        assert!(
+            matches!(&got, Err(MemberError::Refused(m)) if m.starts_with("no linearizable read")),
+            "{got:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_barrier_that_never_settles_is_refused_at_the_bound() {
+        // Paused time: the 10 s bound elapses at once, so no real sleep is needed.
+        let started = tokio::time::Instant::now();
+        let got = barrier_outcome(std::future::pending::<Barrier>(), Duration::from_secs(10)).await;
+        assert_eq!(started.elapsed(), Duration::from_secs(10));
+        assert!(
+            matches!(&got, Err(MemberError::Refused(m)) if m.contains("in time")),
+            "{got:?}"
+        );
     }
 }
 

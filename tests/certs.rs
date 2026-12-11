@@ -1687,6 +1687,29 @@ async fn a_removed_members_certificate_is_refused_without_a_revoke() {
     }
 }
 
+/// A removed member can still be revoked afterwards: the Revoke commits, the id stays removed, and
+/// its certificate is refused on the forward route as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removed_member_can_be_revoked_after_the_removal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, raft, access) = single_member(tmp.path()).await;
+    admit_learner(&raft, &access, 3).await;
+    talaan_raft::remove_member(&raft, 3).await.unwrap();
+    wait_removed(&access, 3).await;
+    wait_membership_committed(&raft).await;
+    talaan_raft::revoke_member(&raft, &access, 3).await.unwrap();
+    assert!(access.is_revoked(3), "the Revoke applied");
+    assert!(access.is_removed(3), "the removal is kept");
+    // Idempotent once revoked, as for any id.
+    talaan_raft::revoke_member(&raft, &access, 3).await.unwrap();
+    let (addr, _) = serve_tls(raft_app(&raft, &dir, &access, Auth::Certificate), false).await;
+    let mut conn = OneConnection::open_member(addr.port(), 3).await;
+    let (status, _) = conn
+        .send(Method::POST, "/raft/forward", FORWARD_DELETE)
+        .await;
+    assert_eq!(status, 403, "a revoked and removed member's forward");
+}
+
 /// A removed id cannot be added again: the refusal names the removal, before any release check.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_removed_id_cannot_be_added_again() {
@@ -1702,6 +1725,25 @@ async fn a_removed_id_cannot_be_added_again() {
         matches!(&err, MemberError::Refused(m) if m.contains("removed")),
         "a refusal that names the removal, got {err:?}"
     );
+}
+
+/// A removed member's certificate is refused on the forward route in both certificate-admitting
+/// modes when no bearer is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removed_members_forward_is_refused_in_each_mode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, raft, access) = single_member(tmp.path()).await;
+    admit_learner(&raft, &access, 3).await;
+    talaan_raft::remove_member(&raft, 3).await.unwrap();
+    wait_removed(&access, 3).await;
+    for auth in [Auth::Certificate, Auth::Either] {
+        let (addr, _) = serve_tls(raft_app(&raft, &dir, &access, auth), false).await;
+        let mut conn = OneConnection::open_member(addr.port(), 3).await;
+        let (status, _) = conn
+            .send_cert_only(Method::POST, "/raft/forward", FORWARD_DELETE)
+            .await;
+        assert_eq!(status, 403, "a removed member's forward in {auth:?}");
+    }
 }
 
 /// The lag case: a member that committed a membership admits a certificate for a leader its

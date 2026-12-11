@@ -224,52 +224,40 @@ fn count(dir: &Directory) -> usize {
         .unwrap_or(0)
 }
 
+// The helpers below have no cap of their own: each runs inside `within`, whose 60 s deadline bounds
+// the whole test and dumps every node's state when it passes.
 async fn wait_count(n: &Node, want: usize) {
-    let t = Instant::now();
     while count(&n.dir) < want {
-        assert!(
-            t.elapsed() < Duration::from_secs(60),
-            "a member has {} of {want} users: it never caught up",
-            count(&n.dir)
-        );
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
 }
 
 /// Wait until the leader's log is purged (its snapshot has been built and its entries dropped).
 async fn until_purged(n: &Node) {
-    let t = Instant::now();
     while n.raft.metrics().borrow_watched().purged.is_none() {
-        assert!(
-            t.elapsed() < Duration::from_secs(60),
-            "the leader never purged its log"
-        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
-/// Wait until `n` reports an installed snapshot. Its metrics update after the install writes the
-/// cut, so this is read after `wait_cut`, not in the same step.
-async fn wait_snapshot(n: &Node) {
-    let t = Instant::now();
-    while n.raft.metrics().borrow_watched().snapshot.is_none() {
-        assert!(
-            t.elapsed() < Duration::from_secs(60),
-            "the joiner never took a snapshot"
-        );
+/// Wait until `n` reports a snapshot at or past `index`, the leader's when the joiner was let in. The
+/// leader may build a newer one before the install, so equality would wait forever. Its metrics update
+/// after the install writes the cut, so this is read after `wait_cut`, not in the same step.
+async fn wait_snapshot(n: &Node, index: u64) {
+    while n
+        .raft
+        .metrics()
+        .borrow_watched()
+        .snapshot
+        .as_ref()
+        .is_none_or(|l| l.index < index)
+    {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
 /// Wait until `n` has applied a cut of `want`: its users can arrive before the Compact entry does.
 async fn wait_cut(n: &Node, want: u64) {
-    let t = Instant::now();
     while n.store.compacted_scanned().unwrap() != want {
-        assert!(
-            t.elapsed() < Duration::from_secs(60),
-            "the member's cut is {}, not {want}",
-            n.store.compacted_scanned().unwrap()
-        );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
@@ -319,6 +307,14 @@ async fn a_far_behind_member_takes_the_cut_and_follows_later_cuts() {
             poll(&a).await;
             a.raft.trigger().snapshot().await.expect("trigger snapshot");
             until_purged(&a).await;
+            let leader_snapshot = a
+                .raft
+                .metrics()
+                .borrow_watched()
+                .snapshot
+                .as_ref()
+                .expect("the leader built a snapshot")
+                .index;
             gate.store(true, Ordering::SeqCst);
             wait_count(&b, 300).await;
             // The users arrive before the cut is applied: wait for the joiner's cut itself.
@@ -328,7 +324,7 @@ async fn a_far_behind_member_takes_the_cut_and_follows_later_cuts() {
                 a.store.compacted_scanned().unwrap(),
                 "the joiner holds the same cut"
             );
-            wait_snapshot(&b).await;
+            wait_snapshot(&b, leader_snapshot).await;
 
             // Later cuts reach the joiner through its own log (Compact entries it applies).
             fill(&a, 300, 50).await;
