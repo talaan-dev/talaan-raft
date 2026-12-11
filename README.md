@@ -79,6 +79,22 @@ upgrade.
 
 Removals applied by an earlier build are not on the removed list. Once every member runs this release and the version gate passes, run `revoke_member(id)` for each such id. Members running an earlier release do not apply the removed list, so upgrade every member before relying on it.
 
+## Auth modes
+
+`http::router_with_auth` takes an `Auth` mode that decides how the Raft routes admit a request (`cluster.auth` in the
+`talaan` server):
+
+- `Auth::Secret` (the default, `"secret"`): the cluster secret as a Bearer token. A client certificate is ignored.
+- `Auth::Certificate` (`"certs"`): a verified member certificate only. The secret is not read on these routes.
+- `Auth::Either` (`"both"`): a verified member certificate, or the cluster secret; either one is enough.
+
+Membership routes (`/raft/members*`) take the cluster secret in every mode. In `Either` and `Certificate`, member
+`raft_url`s must be `https://` (`Access::https_only`): `add_member` and `set_addresses` refuse `http://` and
+`local://`. The router sets this when it is built, so an in-process `add_member` made before that is not covered.
+
+`Either` is a migration mode. Its secret fallback admits a removed id that presents the secret (see above), and a
+record without an SPKI pin stays unbound. Use `Certificate` for key-bound membership.
+
 ## Write forwarding
 
 A write that reaches a follower is sent to the leader over the Raft port (`POST /raft/forward`,
@@ -107,6 +123,23 @@ let app = talaan_raft::http::router(raft, secret.clone(), access.clone())
 - `forward` blocks: call Directory writes from a blocking thread (`spawn_blocking`), as every
   Talaan adapter does, never from an async task.
 
+## Compaction
+
+`Cluster::compact(before)` cuts the directory's history on every member at the same point. It runs on the leader and
+cuts one window at a time: each window is one `Entry::Compact` log entry (`{"compact":{"before":N}}`), and no window
+moves the scan point more than `COMPACT_WINDOW` (1000) sequence numbers. The leader picks each window and writes it
+into the entry, so every member applies the same cut. It returns `CompactStep { scanned, done }`; call it again
+until `done`.
+
+Each member that takes part needs a `Compactor` (`Cluster::with_compactor`): a trait with `compact(before)` and
+`compacted_scanned()`, backed by the store the `Directory` uses. A cut waits until every member reports a compactor,
+and a member without one halts when it applies a Compact entry. `compact` is refused while a membership change is
+uncommitted or the version gate does not pass.
+
+A snapshot carries the cut. Snapshot format 3 holds `compacted_before`, the revoked set and the kept events under
+`kept`. A member running talaan 0.7.1 refuses format 3 rather than install it without the cut, and a member whose history was
+compacted refuses formats 1 and 2. Built for talaan 0.8.0.
+
 ## From an existing server
 
 `talaan_raft::seed(&cluster, member, &old_store)` on the first member: it forms a cluster of one,
@@ -123,11 +156,11 @@ memory limit leaves little room: give members 512 MiB once the log nears 64 MiB.
 When a snapshot is larger than a member accepts, the leader logs an error naming the member, the size and
 `cluster.max_message_mib`, and that member stays behind (`talaan cluster status` shows it). Raise the limit and the
 memory on every member; re-adding the member does not help, as it needs the same snapshot. Streaming snapshots,
-without these limits, are planned for 0.7.0.
+without these limits, are planned.
 
 ```toml
 [dependencies]
-talaan-raft = "0.5"
+talaan-raft = "0.7"
 ```
 
 License: Apache-2.0
