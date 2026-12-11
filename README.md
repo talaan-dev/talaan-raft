@@ -134,7 +134,8 @@ until `done`.
 Each member that takes part needs a `Compactor` (`Cluster::with_compactor`): a trait with `compact(before)` and
 `compacted_scanned()`, backed by the store the `Directory` uses. A cut waits until every member reports a compactor,
 and a member without one halts when it applies a Compact entry. `compact` is refused while a membership change is
-uncommitted or the version gate does not pass.
+uncommitted, the version gate does not pass, or its read barrier does not settle within 10 s; on a member that is not
+(or stops being) the leader it returns `NotLeader` with the leader when known.
 
 A snapshot carries the cut. Snapshot format 3 holds `compacted_before`, the revoked set and the kept events under
 `kept`. A member running talaan 0.7.1 refuses format 3 rather than install it without the cut, and a member whose history was
