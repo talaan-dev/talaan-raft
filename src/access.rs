@@ -36,6 +36,9 @@ pub struct Access {
     /// means the gate fails closed: no Revoke and no format-2 snapshot.
     release: OnceLock<Release>,
     revoked: RwLock<BTreeSet<u64>>,
+    /// Members a committed membership change dropped (not revoked). Refused on Raft routes in the
+    /// certificate modes. Persisted in `Applied` and carried by snapshots.
+    removed: RwLock<BTreeSet<u64>>,
     /// Polled `release` of each other member, with when it was read.
     seen: Mutex<BTreeMap<u64, (Instant, Option<String>)>>,
     /// Whether this member runs a compactor (`Cluster::with_compactor`). A member without one must
@@ -70,6 +73,7 @@ impl Access {
             id,
             release: OnceLock::new(),
             revoked: RwLock::new(BTreeSet::new()),
+            removed: RwLock::new(BTreeSet::new()),
             seen: Mutex::new(BTreeMap::new()),
             compacts: AtomicBool::new(false),
             cut: AtomicBool::new(false),
@@ -95,8 +99,11 @@ impl Access {
     /// Whether a verified certificate that names member `id` may send a Raft message (the certificate
     /// modes; the message's sender must still be `id`). Once a membership is committed, any certificate is
     /// admitted: a node's own view of membership can lag, so it is not an allow-list. Before that, only an
-    /// id this member was given (fail closed: unset means none). A revoked id is refused before this.
+    /// id this member was given (fail closed: unset means none). A revoked or removed id is refused before this.
     pub fn admits(&self, id: u64) -> bool {
+        if self.is_removed(id) {
+            return false;
+        }
         self.committed.load(Ordering::SeqCst) || self.admit.read().unwrap().contains(&id)
     }
 
@@ -105,6 +112,9 @@ impl Access {
     /// (`RaftMetrics::membership_config`, which includes entries not yet committed). With no membership in
     /// the log, only an id this member was given.
     pub fn admits_forward(&self, id: u64) -> bool {
+        if self.is_removed(id) {
+            return false;
+        }
         let effective = self.raft.get().and_then(|raft| {
             let m = raft.metrics();
             let m = openraft::rt::WatchReceiver::borrow_watched(&m);
@@ -202,6 +212,20 @@ impl Access {
 
     pub(crate) fn add_revoked(&self, id: u64) {
         self.revoked.write().unwrap().insert(id);
+    }
+
+    /// Whether a committed membership change dropped `id` (it was not revoked).
+    pub fn is_removed(&self, id: u64) -> bool {
+        self.removed.read().unwrap().contains(&id)
+    }
+
+    /// Replace the removed set with the one from a durable record (on open, or when a snapshot is installed).
+    pub(crate) fn replace_removed(&self, set: BTreeSet<u64>) {
+        *self.removed.write().unwrap() = set;
+    }
+
+    pub(crate) fn add_removed(&self, ids: impl IntoIterator<Item = u64>) {
+        self.removed.write().unwrap().extend(ids);
     }
 
     /// Record the `release` a member reported in its status (`None`: it reported none, so it is old).
@@ -407,6 +431,22 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admits_forward_refuses_a_removed_id_even_when_it_was_given() {
+        // No raft handle: the fallback is the given set. A removed id is refused before that set is read.
+        let a = Access::new(1);
+        a.set_admit([3, 4]);
+        a.add_removed([3]);
+        assert!(
+            !a.admits_forward(3),
+            "a removed id is refused on the forward route"
+        );
+        assert!(
+            a.admits_forward(4),
+            "an id that was not removed is still given"
+        );
+    }
 
     #[test]
     fn release_numbers_compare_as_versions() {
