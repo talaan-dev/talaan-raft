@@ -12,8 +12,17 @@ All notable changes to this project are documented here. The format follows
 - Certificate modes: a node with no committed membership admits a certificate only for an id it was given.
   `form` gives it the founder ids, and `Cluster::admit_before_membership(ids)` gives them to a joiner. An unset
   list admits none (fail closed). Once a membership is committed, any certificate the listener
-  verified and that is not revoked is admitted, subject to the sender rule. Revoked members stay refused.
-- Forward from a certificate is admitted only for an id in the leader's latest membership in its log.
+  verified and that is not revoked or removed is admitted, subject to the sender rule. Revoked members stay
+  refused.
+- A member that a committed membership change drops (a removal, with or without a revoke) is recorded as
+  removed when that change applies on the member, and in every mode `add_member` refuses the id. The id is kept
+  across restarts and snapshots, and a member that installs a snapshot also records the ids that snapshot
+  drops. In the certificate mode (`Certificate`) the Raft routes refuse the removed id's certificate. In `Either`
+  a removed id that presents the cluster secret is still admitted, and in `Secret` the routes check only the
+  secret. Rotate the cluster secret when a member is removed.
+- Removals applied by an earlier build are not on the removed list. Once every member runs this release and the version gate passes, run `revoke_member(id)` for each such id. Members running an earlier release do not apply the removed list, so upgrade every member before relying on it.
+- Forward from a certificate is admitted only for an id in the leader's latest membership in its log, and never
+  for a removed id.
 - Outbound: `http::client_builder_pinned`, `HttpNetwork::with_identity_pinned` and
   `HttpForwarder::with_identity_pinned` require a pinned member intermediate (SPKI pin) to have signed the
   server leaf. With no pins they behave as the existing constructors, which are unchanged.

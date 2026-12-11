@@ -54,6 +54,17 @@ sends from every member. `add_member` refuses that id from then on. A Revoke wai
 committed membership has no pending change and every member reports a `release` (set with
 `Cluster::with_release`, polled with `poll_releases`) at least the minimum; unknown counts as old.
 
+A member that a committed membership change drops (`remove_member`, without a Revoke) is recorded as removed
+once that change applies on the member. In every mode `add_member` refuses its id, and the id is kept across
+restarts and snapshots. What the Raft routes do with it depends on the mode:
+
+- `Certificate`: the routers refuse the removed id's certificate.
+- `Either`: the routers still admit a removed id that presents the cluster secret. Rotate the cluster secret
+  when a member is removed.
+- `Secret`: the routers check only the cluster secret. Rotate the cluster secret when a member is removed.
+
+Removals applied by an earlier build are not on the removed list. Once every member runs this release and the version gate passes, run `revoke_member(id)` for each such id. Members running an earlier release do not apply the removed list, so upgrade every member before relying on it.
+
 ## Write forwarding
 
 A write that reaches a follower is sent to the leader over the Raft port (`POST /raft/forward`,

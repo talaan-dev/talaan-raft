@@ -648,7 +648,21 @@ pub async fn add_member(
     check_member(&member, access.https_only())?;
     let _one = MEMBERSHIP.lock().await;
     let now = ensure_leader(raft)?;
-    if access.is_revoked(id) {
+    // Read barrier: the removed and revoked sets are applied state, and a new leader may not have
+    // applied a removal it has committed yet. ReadIndex waits until this node has applied its commit index.
+    // Bounded (as a write is, 10s): the MEMBERSHIP lock is held across this wait.
+    let barrier = raft.ensure_linearizable(openraft::raft::ReadPolicy::ReadIndex);
+    match tokio::time::timeout(std::time::Duration::from_secs(10), barrier).await {
+        Ok(read) => {
+            read.map_err(|e| MemberError::Refused(format!("no linearizable read: {e}")))?;
+        }
+        Err(_) => {
+            return Err(MemberError::Refused(
+                "the leader has not applied its commit index in time; retry".into(),
+            ));
+        }
+    }
+    if access.is_revoked(id) || access.is_removed(id) {
         return Err(MemberError::Refused(format!(
             "member {id} was removed from the cluster; use a new id"
         )));
