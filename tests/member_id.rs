@@ -76,6 +76,8 @@ async fn is_new_until_the_member_takes_part() {
         raft_url: "local://1".into(),
         ldap_url: "ldap://n1:389".into(),
         api_url: "http://n1:8080".into(),
+
+        spki: None,
     };
     raft.initialize(std::collections::BTreeMap::from([(1, me)]))
         .await

@@ -118,6 +118,8 @@ async fn raft_moves_to_its_own_port() {
         raft_url: raft_url.into(),
         ldap_url: "ldap://x:389".into(),
         api_url: n.api_url.clone(),
+
+        spki: None,
     };
 
     // A 0.4-style cluster: Raft on the API port.

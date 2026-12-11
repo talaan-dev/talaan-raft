@@ -115,6 +115,8 @@ async fn cluster(tmp: &[tempfile::TempDir]) -> (Vec<Node>, usize) {
                 raft_url: url.clone(),
                 ldap_url: format!("ldap://n{id}:389"),
                 api_url: String::new(),
+
+                spki: None,
             },
         );
         nodes.push(Node {

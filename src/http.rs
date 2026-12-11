@@ -21,9 +21,10 @@ use openraft::raft::{
 };
 use openraft::vote::RaftLeaderId;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::io::Cursor;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[derive(Serialize, Deserialize)]
 struct SnapshotBody {
@@ -136,6 +137,9 @@ pub fn router_with_auth(
     let big = || DefaultBodyLimit::max(limit);
     if auth != Auth::Secret {
         access.require_https();
+        if auth == Auth::Certificate {
+            access.require_certificate();
+        }
     }
     let gate = Arc::new(Gate {
         secret: secret.clone(),
@@ -156,6 +160,7 @@ pub fn router_with_auth(
             "/raft/members/{id}",
             axum::routing::delete(remove_member).put(set_addresses),
         )
+        .route("/raft/members/{id}/spki", axum::routing::put(rebind_member))
         .route_layer(axum::middleware::from_fn_with_state(
             Arc::new(secret),
             require_bearer,
@@ -196,13 +201,19 @@ pub(crate) async fn require_auth(
         }
         return next.run(req).await;
     }
-    let peer = req.extensions().get::<PeerIdentity>().map(|p| p.id);
-    let admitted = peer.is_some_and(|id| {
-        if gate.forward {
+    let peer = req
+        .extensions()
+        .get::<PeerIdentity>()
+        .map(|p| (p.id, p.spki));
+    // The id must be admitted, and the certificate's key must match the record bound to that id.
+    // Covers append, vote, prevote, snapshot and forward (all behind this gate).
+    let admitted = peer.is_some_and(|(id, spki)| {
+        let known = if gate.forward {
             gate.access.admits_forward(id)
         } else {
             gate.access.admits(id)
-        }
+        };
+        known && gate.access.key_matches(id, &spki)
     });
     if admitted {
         return next.run(req).await;
@@ -436,6 +447,24 @@ async fn set_addresses(
     membership(crate::set_addresses(&s.raft, &s.access, id, m).await)
 }
 
+/// `PUT /raft/members/{id}/spki` with `{"spki": "sha256/<base64>"}`: rebind the member to a renewed key.
+/// On the membership group (cluster secret only), never a certificate route.
+async fn rebind_member(
+    State(s): State<Arc<Srv>>,
+    axum::extract::Path(id): axum::extract::Path<u64>,
+    body: Bytes,
+) -> Response {
+    #[derive(Deserialize)]
+    struct Rebind {
+        spki: String,
+    }
+    let b: Rebind = match parse(&body) {
+        Ok(b) => b,
+        Err(r) => return r,
+    };
+    membership(crate::rebind_member(&s.raft, &s.access, id, b.spki).await)
+}
+
 async fn vote(
     State(s): State<Arc<Srv>>,
     peer: Option<Extension<PeerIdentity>>,
@@ -591,6 +620,81 @@ async fn snapshot(
 pub struct HttpNetwork {
     client: reqwest::Client,
     secret: String,
+    /// Pinned mode: one client per member (see [`PinnedClients`]).
+    pinned: PinnedClients,
+}
+
+/// Pinned clients by `(member id, URL, forward)`.
+type ClientCache = BTreeMap<(u64, String, bool), reqwest::Client>;
+
+/// What a pinned client is built from (`with_identity_pinned`), and the clients built so far, by
+/// `(member id, URL, forward)`. A client dials one member at one address: its verifier requires that
+/// member's id in the leaf (`client_builder_pinned_for`). `forward` adds the forwarder's timeouts.
+#[derive(Clone, Default)]
+pub(crate) struct PinnedClients {
+    setup: Option<Arc<PinnedSetup>>,
+    clients: Arc<Mutex<ClientCache>>,
+}
+
+struct PinnedSetup {
+    ca_pem: Vec<u8>,
+    pins: Vec<String>,
+    identity_pem: Option<Vec<u8>>,
+}
+
+impl PinnedClients {
+    /// Pinned mode when `pins` is non-empty; otherwise `None` clients (the shared client is used).
+    pub(crate) fn new(ca_pem: &[u8], pins: &[String], identity_pem: Option<&[u8]>) -> Self {
+        let setup = (!pins.is_empty()).then(|| {
+            Arc::new(PinnedSetup {
+                ca_pem: ca_pem.to_vec(),
+                pins: pins.to_vec(),
+                identity_pem: identity_pem.map(<[u8]>::to_vec),
+            })
+        });
+        Self {
+            setup,
+            clients: Arc::default(),
+        }
+    }
+
+    /// The client for member `id` at `url`: the shared `base` when not pinned. Pinned mode builds one per
+    /// `(id, url, forward)` and drops this id's clients at other addresses.
+    pub(crate) fn client(
+        &self,
+        base: &reqwest::Client,
+        id: u64,
+        url: &str,
+        forward: bool,
+    ) -> reqwest::Client {
+        let Some(setup) = &self.setup else {
+            return base.clone();
+        };
+        let mut clients = self.clients.lock().unwrap();
+        let key = (id, url.to_string(), forward);
+        if let Some(c) = clients.get(&key) {
+            return c.clone();
+        }
+        // Built from the same inputs `with_identity_pinned` checked, so this does not fail.
+        let mut b = client_builder_pinned_for(
+            &setup.ca_pem,
+            &setup.pins,
+            setup.identity_pem.as_deref(),
+            Some(id),
+        )
+        .expect("pinned client inputs were checked at construction");
+        if forward {
+            b = b
+                .connect_timeout(std::time::Duration::from_secs(2))
+                .pool_max_idle_per_host(0);
+        }
+        let c = b
+            .build()
+            .expect("pinned client inputs were checked at construction");
+        clients.retain(|(other, _, f), _| *other != id || *f != forward);
+        clients.insert(key, c.clone());
+        c
+    }
 }
 
 /// The HTTP client members use to reach each other (and that the server's founder check and
@@ -644,6 +748,18 @@ pub fn client_builder_pinned(
     pins: &[String],
     identity_pem: Option<&[u8]>,
 ) -> Result<reqwest::ClientBuilder, String> {
+    client_builder_pinned_for(ca_pem, pins, identity_pem, None)
+}
+
+/// [`client_builder_pinned`] for a client that dials member `expected`: with `Some(id)`, the server leaf's
+/// only URI SAN must name member `id` (`urn:talaan:<cluster>:member:<id>`), so a certificate for another
+/// member served at this member's address is refused. `None` checks no id.
+pub fn client_builder_pinned_for(
+    ca_pem: &[u8],
+    pins: &[String],
+    identity_pem: Option<&[u8]>,
+    expected: Option<u64>,
+) -> Result<reqwest::ClientBuilder, String> {
     use rustls::pki_types::pem::PemObject;
     if pins.is_empty() {
         let identity = identity_pem
@@ -667,6 +783,7 @@ pub fn client_builder_pinned(
     let verifier = Arc::new(PinnedVerifier {
         inner,
         pins: pins.to_vec(),
+        expected,
     });
     let builder = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::aws_lc_rs::default_provider(),
@@ -702,6 +819,8 @@ pub fn client_builder_pinned(
 struct PinnedVerifier {
     inner: Arc<rustls::client::WebPkiServerVerifier>,
     pins: Vec<String>,
+    /// The member the client dials: the leaf's URI SAN must name it (`None`: no id check).
+    expected: Option<u64>,
 }
 
 impl rustls::client::danger::ServerCertVerifier for PinnedVerifier {
@@ -730,6 +849,15 @@ impl rustls::client::danger::ServerCertVerifier for PinnedVerifier {
                 ocsp,
                 now,
             ) {
+                // The chain says who signed the leaf; this says which member the leaf is. A certificate
+                // for another member, served at this member's address, is refused.
+                if let Some(id) = self.expected
+                    && crate::tls::member_uri_id(end_entity.as_ref()) != Some(id)
+                {
+                    return Err(rustls::Error::General(format!(
+                        "server certificate is not member {id}'s"
+                    )));
+                }
                 return Ok(verified);
             }
         }
@@ -782,10 +910,16 @@ impl HttpNetwork {
         pins: &[String],
         identity_pem: Option<&[u8]>,
     ) -> Result<Self, String> {
+        // Build once now, so a bad CA, pin or identity is refused at start (the per-member clients use the
+        // same inputs with the member id added).
         let client = client_builder_pinned(ca_pem, pins, identity_pem)?
             .build()
             .map_err(|e| format!("raft HTTP client: {e}"))?;
-        Ok(Self { client, secret })
+        Ok(Self {
+            client,
+            secret,
+            pinned: PinnedClients::new(ca_pem, pins, identity_pem),
+        })
     }
 
     /// Like `with_ca`, presenting `identity` (this member's certificate and key) to the peers that ask for
@@ -799,22 +933,29 @@ impl HttpNetwork {
         let client = client_builder_with_identity(ca_pem, identity)?
             .build()
             .map_err(|e| format!("raft HTTP client: {e}"))?;
-        Ok(Self { client, secret })
+        Ok(Self {
+            client,
+            secret,
+            pinned: PinnedClients::default(),
+        })
     }
 }
 
 pub struct HttpClient {
     net: HttpNetwork,
     base: String,
+    client: reqwest::Client,
 }
 
 impl RaftNetworkFactory<TypeConfig> for HttpNetwork {
     type Network = HttpClient;
 
-    async fn new_client(&mut self, _target: u64, node: &Member) -> HttpClient {
+    async fn new_client(&mut self, target: u64, node: &Member) -> HttpClient {
+        let base = node.raft_url.trim_end_matches('/').to_string();
         HttpClient {
+            client: self.pinned.client(&self.client, target, &base, false),
             net: self.clone(),
-            base: node.raft_url.trim_end_matches('/').to_string(),
+            base,
         }
     }
 }
@@ -833,7 +974,7 @@ impl HttpClient {
     ) -> Result<T, Fail> {
         let body = serde_json::to_vec(body).map_err(|e| Fail::Other(e.to_string()))?;
         let size = body.len();
-        let req = self.net.client.post(format!("{}/raft/{path}", self.base));
+        let req = self.client.post(format!("{}/raft/{path}", self.base));
         let r = with_secret(req, &self.net.secret)
             .header(header::CONTENT_TYPE, "application/json")
             .timeout(ttl)
@@ -1025,6 +1166,8 @@ mod secret_tests {
             raft_url: url,
             ldap_url: String::new(),
             api_url: String::new(),
+
+            spki: None,
         };
         let client = net.new_client(2, &member).await;
         match client
@@ -1185,6 +1328,8 @@ mod window_tests {
             raft_url: format!("local://{id}"),
             ldap_url: format!("ldap://n{id}:389"),
             api_url: format!("http://n{id}:8080"),
+
+            spki: None,
         }
     }
 

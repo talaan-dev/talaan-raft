@@ -44,6 +44,11 @@ pub struct Member {
     pub ldap_url: String,
     /// Talaan's HTTP API on this member (failed-login reports go to the leader's).
     pub api_url: String,
+    /// The SPKI pin (`sha256/<base64>`) of the member certificate this record is bound to. Set by the
+    /// admin at `add_member` (required in certificate modes), changed only by `rebind_member`. `None` for a
+    /// record written before the binding existed, or in a cluster without certificates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spki: Option<String>,
 }
 
 /// One directory operation with its side effects, as the leader validated it.
@@ -646,22 +651,12 @@ pub async fn add_member(
     voter: bool,
 ) -> Result<Status, MemberError> {
     check_member(&member, access.https_only())?;
+    if let Some(pin) = &member.spki {
+        check_spki(pin)?;
+    }
     let _one = MEMBERSHIP.lock().await;
     let now = ensure_leader(raft)?;
-    // Read barrier: the removed and revoked sets are applied state, and a new leader may not have
-    // applied a removal it has committed yet. ReadIndex waits until this node has applied its commit index.
-    // Bounded (as a write is, 10s): the MEMBERSHIP lock is held across this wait.
-    let barrier = raft.ensure_linearizable(openraft::raft::ReadPolicy::ReadIndex);
-    match tokio::time::timeout(std::time::Duration::from_secs(10), barrier).await {
-        Ok(read) => {
-            read.map_err(|e| MemberError::Refused(format!("no linearizable read: {e}")))?;
-        }
-        Err(_) => {
-            return Err(MemberError::Refused(
-                "the leader has not applied its commit index in time; retry".into(),
-            ));
-        }
-    }
+    read_barrier(raft).await?;
     if access.is_revoked(id) || access.is_removed(id) {
         return Err(MemberError::Refused(format!(
             "member {id} was removed from the cluster; use a new id"
@@ -684,6 +679,12 @@ pub async fn add_member(
             "member {id} already exists with other addresses; remove it first"
         )));
     }
+    // Checked after the release and compaction gates, so those refusals keep their order.
+    if member.spki.is_none() && access.certificate_only() {
+        return Err(MemberError::Refused(format!(
+            "member {id} needs its certificate's key pin (spki) in a certificate cluster"
+        )));
+    }
     raft.add_learner(id, member, true)
         .await
         .map_err(member_err)?;
@@ -694,6 +695,37 @@ pub async fn add_member(
             .map_err(member_err)?;
     }
     Ok(status(raft))
+}
+
+/// Read barrier: the removed and revoked sets are applied state, and a new leader may not have
+/// applied a removal it has committed yet. ReadIndex waits until this node has applied its commit index.
+/// Bounded (as a write is, 10s): the MEMBERSHIP lock is held across this wait.
+async fn read_barrier(raft: &TalaanRaft) -> Result<(), MemberError> {
+    let barrier = raft.ensure_linearizable(openraft::raft::ReadPolicy::ReadIndex);
+    match tokio::time::timeout(std::time::Duration::from_secs(10), barrier).await {
+        Ok(read) => read
+            .map(|_| ())
+            .map_err(|e| MemberError::Refused(format!("no linearizable read: {e}"))),
+        Err(_) => Err(MemberError::Refused(
+            "the leader has not applied its commit index in time; retry".into(),
+        )),
+    }
+}
+
+/// A member's SPKI pin must be `sha256/<base64 of 32 bytes>`, the form `tls::spki_pin` returns.
+pub fn check_spki(pin: &str) -> Result<(), MemberError> {
+    use base64::Engine;
+    let ok = pin
+        .strip_prefix("sha256/")
+        .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+        .is_some_and(|d| d.len() == 32);
+    if ok {
+        Ok(())
+    } else {
+        Err(MemberError::Refused(
+            "the member's key pin must be sha256/<base64 of 32 bytes> (the SPKI digest of its certificate)".into(),
+        ))
+    }
 }
 
 /// Revoke member `id` (design 2.7): from the moment this commits, every member refuses its traffic.
@@ -748,10 +780,55 @@ pub async fn set_addresses(
     check_member(&member, access.https_only())?;
     let _one = MEMBERSHIP.lock().await;
     let now = ensure_leader(raft)?;
-    if !now.members.contains_key(&id) {
+    let Some(cur) = now.members.get(&id) else {
         return Err(MemberError::Refused(format!("no member {id}")));
+    };
+    // The bound key changes only through rebind_member.
+    if member.spki != cur.spki {
+        return Err(MemberError::Refused(format!(
+            "member {id}'s key pin changes only through rebind_member"
+        )));
     }
-    let was_voter = now.voters.contains(&id);
+    put_node(raft, id, member, now.voters.contains(&id)).await
+}
+
+/// Rebind member `id` to the key pin `spki` (the SPKI digest of its renewed certificate): the way a
+/// legitimate key change takes effect. Refused for a removed or revoked id, which never comes back.
+/// The authority is the cluster secret, as for every membership route; every member holds it. The old
+/// key is refused once this change applies on each member.
+pub async fn rebind_member(
+    raft: &TalaanRaft,
+    access: &Access,
+    id: u64,
+    spki: String,
+) -> Result<Status, MemberError> {
+    check_spki(&spki)?;
+    let _one = MEMBERSHIP.lock().await;
+    let now = ensure_leader(raft)?;
+    read_barrier(raft).await?;
+    if access.is_revoked(id) || access.is_removed(id) {
+        return Err(MemberError::Refused(format!(
+            "member {id} was removed or revoked; a rebind cannot bring it back"
+        )));
+    }
+    let Some(cur) = now.members.get(&id) else {
+        return Err(MemberError::Refused(format!("no member {id}")));
+    };
+    let member = Member {
+        spki: Some(spki),
+        ..cur.clone()
+    };
+    put_node(raft, id, member, now.voters.contains(&id)).await
+}
+
+/// Commit a new record for member `id`, and undo it if the member came back as a learner (it was removed
+/// meanwhile by another leader). Callers hold MEMBERSHIP.
+async fn put_node(
+    raft: &TalaanRaft,
+    id: u64,
+    member: Member,
+    was_voter: bool,
+) -> Result<Status, MemberError> {
     raft.change_membership(
         openraft::ChangeMembers::SetNodes(std::collections::BTreeMap::from([(id, member)])),
         false,
@@ -872,5 +949,48 @@ impl Consensus for RaftConsensus {
                 "no majority confirmed the write in time; it may still be applied".into(),
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod spki_format_tests {
+    use super::Member;
+
+    /// A record written before the binding existed has no `spki` key, and an unbound record writes none,
+    /// so older members read and write it exactly as before.
+    #[test]
+    fn an_unbound_member_keeps_the_old_wire_shape() {
+        let old = r#"{"raft_url":"https://a","ldap_url":"ldap://a","api_url":"http://a"}"#;
+        let m: Member = serde_json::from_str(old).unwrap();
+        assert_eq!(m.spki, None);
+        assert_eq!(serde_json::to_string(&m).unwrap(), old);
+    }
+
+    /// The v0.6.0 `Member` shape, which talaan 0.7.2 builds against: no `spki`, no `deny_unknown_fields`.
+    #[derive(serde::Deserialize)]
+    struct ReleasedMember {
+        raft_url: String,
+        ldap_url: String,
+        api_url: String,
+    }
+
+    /// An earlier release reads a bound record and ignores the pin (it does not reject the record).
+    #[test]
+    fn an_earlier_release_ignores_the_pin() {
+        let bound = r#"{"raft_url":"https://a","ldap_url":"ldap://a","api_url":"http://a","spki":"sha256/AAAA"}"#;
+        let old: ReleasedMember = serde_json::from_str(bound).unwrap();
+        assert_eq!(
+            (old.raft_url.as_str(), old.api_url.as_str()),
+            ("https://a", "http://a")
+        );
+        assert_eq!(old.ldap_url, "ldap://a");
+    }
+
+    #[test]
+    fn a_bound_member_round_trips_its_pin() {
+        let bound = r#"{"raft_url":"https://a","ldap_url":"ldap://a","api_url":"http://a","spki":"sha256/AAAA"}"#;
+        let m: Member = serde_json::from_str(bound).unwrap();
+        assert_eq!(m.spki.as_deref(), Some("sha256/AAAA"));
+        assert_eq!(serde_json::to_string(&m).unwrap(), bound);
     }
 }

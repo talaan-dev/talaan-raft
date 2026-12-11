@@ -22,6 +22,9 @@ pub struct PeerIdentity {
     pub id: u64,
     /// The certificate's `notAfter`, in Unix seconds.
     pub not_after: i64,
+    /// SHA-256 of the certificate's SubjectPublicKeyInfo: the key the member's record is bound to (see
+    /// `Member::spki`).
+    pub spki: [u8; 32],
 }
 
 /// A server config for the Raft listener. Session resumption is off: a resumed connection would skip
@@ -75,23 +78,53 @@ pub fn peer_identity(cluster_id: &str, leaf: &CertificateDer<'_>) -> Result<Peer
     }
     let uri = uri.ok_or("client certificate needs exactly one URI SAN")?;
     let id = parse_member_uri(cluster_id, uri)?;
+    use sha2::Digest;
     Ok(PeerIdentity {
         id,
         not_after: cert.validity().not_after.timestamp(),
+        spki: sha2::Sha256::digest(cert.public_key().raw).into(),
     })
 }
 
 /// `sha256/<base64>` of a certificate's SubjectPublicKeyInfo: the pin form the config uses for an
 /// intermediate. `None` when the bytes are not X.509.
 pub fn spki_pin(der: &[u8]) -> Option<String> {
-    use base64::Engine;
     use sha2::Digest;
     let (_, cert) = X509Certificate::from_der(der).ok()?;
-    let digest = sha2::Sha256::digest(cert.public_key().raw);
-    Some(format!(
+    Some(spki_pin_of(
+        &sha2::Sha256::digest(cert.public_key().raw).into(),
+    ))
+}
+
+/// The pin form of a SHA-256 SPKI digest (see [`spki_pin`]).
+pub fn spki_pin_of(digest: &[u8; 32]) -> String {
+    use base64::Engine;
+    format!(
         "sha256/{}",
         base64::engine::general_purpose::STANDARD.encode(digest)
-    ))
+    )
+}
+
+/// The member id in a leaf's only URI SAN (`urn:talaan:<cluster>:member:<id>`), for the outbound check
+/// that a server answers as the member it was dialled for. The cluster id is checked on the inbound side
+/// (`peer_identity`). `None` when there is not exactly one such URI SAN.
+pub(crate) fn member_uri_id(der: &[u8]) -> Option<u64> {
+    let (_, cert) = X509Certificate::from_der(der).ok()?;
+    let san = cert.subject_alternative_name().ok()??;
+    let mut uris = san.value.general_names.iter().filter_map(|n| match n {
+        GeneralName::URI(u) => Some(*u),
+        _ => None,
+    });
+    let uri = uris.next()?;
+    if uris.next().is_some() {
+        return None;
+    }
+    let (head, id) = uri.rsplit_once(":member:")?;
+    if !head.starts_with("urn:talaan:") {
+        return None;
+    }
+    let n: u64 = id.parse().ok()?;
+    (n.to_string() == id).then_some(n)
 }
 
 /// Whether `issuer`'s key verifies the signature on `leaf`. Both must be X.509 (DER).
