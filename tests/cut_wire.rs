@@ -239,8 +239,9 @@ async fn until_purged(n: &Node) {
     }
 }
 
-/// Wait until `n` reports the snapshot at `index`, the one the leader built. Its metrics update after
-/// the install writes the cut, so this is read after `wait_cut`, not in the same step.
+/// Wait until `n` reports a snapshot at or past `index`, the leader's when the joiner was let in. The
+/// leader may build a newer one before the install, so equality would wait forever. Its metrics update
+/// after the install writes the cut, so this is read after `wait_cut`, not in the same step.
 async fn wait_snapshot(n: &Node, index: u64) {
     while n
         .raft
@@ -248,8 +249,7 @@ async fn wait_snapshot(n: &Node, index: u64) {
         .borrow_watched()
         .snapshot
         .as_ref()
-        .map(|l| l.index)
-        != Some(index)
+        .is_none_or(|l| l.index < index)
     {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
