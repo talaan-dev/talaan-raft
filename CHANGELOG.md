@@ -6,11 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-12
+
+### Security
+- serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650).
+
 ### Changed
 - `add_member` and `rebind_member`: leadership lost while the change waits for its read barrier is now
-  `NotLeader` (409, with a leader hint when one is known; during a leadership transfer the hint is the target, which may not
-  lead yet), so the caller retries on the new leader. It was `Refused`
-  (422). A barrier that times out is still `Refused`.
+  `NotLeader` (409, with a leader hint when one is known; during a leadership transfer the hint is the target,
+  which may not lead yet), so the caller retries on the new leader. It was `Refused` (422). A barrier that times
+  out is still `Refused`.
 - Outbound Raft and forward clients with pinned member intermediates (`http::client_builder_pinned_for`,
   `HttpNetwork::with_identity_pinned`, `HttpForwarder::with_identity_pinned`) now check that the server
   certificate names the member the client dials (its URI SAN). A certificate for one member is refused at
@@ -109,11 +114,13 @@ All notable changes to this project are documented here. The format follows
 - `forward::router_with_auth` in `Either` or `Certificate` also requires `https://` raft URLs, the same rule as `router_with_auth`.
 - **Status gains `mode`, `accepted_member_spki` and `cert_issuer_spki`**, optional and omitted when unset, so
   old readers and writers both work. The HTTP status route reports `mode` from the router's `Auth`.
-- `set_addresses` takes the member's `&Access` (for the https-only rule).
 
 ### Changed
 - **Breaking:** `http::router`, `http::router_with_body_limit`, `forward::router` and `forward::router_with_body_limit`
-  take the member's `Arc<Access>` (from `Cluster::access`). `add_member` takes `&Access`.
+  take the member's `Arc<Access>` (from `Cluster::access`). `add_member` and `set_addresses` take `&Access` (for the
+  https-only rule).
+- **Breaking:** `Member` has a new public field `spki` (`None` for a record without a pin), so struct literals of
+  `Member` must set it. The serialized record omits it when unset.
 - **Breaking:** `Cluster::start` requires a network whose client implements `RaftNetworkV2`; the network is wrapped so
   that no send to a revoked member leaves the member.
 - The lock resolves openraft 0.10.2, the version talaan ships (openraft's 0.10.1 is still accepted by the requirement).
