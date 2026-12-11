@@ -1240,8 +1240,8 @@ mod install_tests {
     //! the snapshot in, `recover` records it; with none of it, it forgets the install; with part
     //! of it (a store that can't import atomically), it refuses to start and says what to do.
     use super::*;
+    use std::sync::Arc;
     use std::sync::atomic::Ordering;
-    use std::sync::{Arc, Mutex};
     use talaan_core::{Entry, Principal};
 
     fn dir(path: &Path) -> Arc<Directory> {
@@ -2546,7 +2546,6 @@ mod cut_tests {
 
     #[tokio::test]
     async fn a_snapshot_install_unions_the_local_removed_set_with_what_it_drops() {
-        let _turn = INSTALL_TURN.lock().unwrap_or_else(|e| e.into_inner());
         // F3a with a non-empty local set: 3 is removed by a real apply, then a snapshot whose config
         // drops 2 and whose own removed set carries 5 is installed. Both sides are kept, 2 is added.
         let t = tempfile::tempdir().unwrap();
@@ -2581,7 +2580,10 @@ mod cut_tests {
             last_membership: StoredMembershipOf::<TypeConfig>::new(Some(log), snap_m),
         };
         let body = encode(0, 2, 0, &BTreeSet::new(), &BTreeSet::from([5]), Vec::new()).unwrap();
-        sm.install(meta, Cursor::new(body)).unwrap();
+        {
+            let _turn = INSTALL_TURN.lock().unwrap_or_else(|e| e.into_inner());
+            sm.install(meta, Cursor::new(body)).unwrap();
+        }
         assert!(access.is_removed(3), "the local removed id is kept");
         assert!(access.is_removed(5), "the snapshot's removed id is taken");
         assert!(
