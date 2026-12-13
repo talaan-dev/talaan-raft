@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-14
+
 ### Changed
 - Snapshot bodies are stored in `snapshots.redb`, next to `raft.redb`, in the data directory. A file-level copy
   (backup or restore) must include `raft.redb` and `snapshots.redb` together.
