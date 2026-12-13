@@ -1,4 +1,4 @@
-//! What a member refuses, and what the version gate reads (design 2.4, 2.6, 2.11).
+//! What a member refuses, and what the version gate reads.
 //!
 //! One [`Access`] per member is shared by the state machine (which writes it as Revokes apply), the
 //! two HTTP routers (inbound), the outbound network wrapper and the membership functions. Every path
@@ -374,7 +374,7 @@ pub(crate) async fn refuse_revoked(
     next.run(req).await
 }
 
-/// Outbound: a send to a revoked member is refused before it leaves (design 2.6). Wraps the network
+/// Outbound: a send to a revoked member is refused before it leaves. Wraps the network
 /// that `Cluster::start` receives, so every network is covered.
 pub(crate) struct Guard<N> {
     pub(crate) inner: N,

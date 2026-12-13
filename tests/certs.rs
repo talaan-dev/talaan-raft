@@ -1,5 +1,5 @@
 //! Per-member certificates on the Raft listener: the handshake, the revoke-mid-connection check on
-//! both routers, and the version gate on membership (design 2.4, 2.10, 2.11, 5.0 items 2 to 4).
+//! both routers, and the version gate on membership.
 //!
 //! The certificates are test-only, made once with openssl (tests/fixtures/certs): one root, a
 //! server leaf for localhost, and member leaves 7 and 8 with URI SANs in cluster
@@ -1827,7 +1827,7 @@ fn key_of(pem: &str) -> ([u8; 32], String) {
     (digest, pin)
 }
 
-/// F6 part 2 (T16): once member 2 is added with the pin of its certificate, a second certificate for id 2
+/// Once member 2 is added with the pin of its certificate, a second certificate for id 2
 /// (same URI SAN, another key) is refused on every Raft route, and the bound certificate is not. The
 /// refusal happens in the gate, before any handler (so for vote, prevote, append, snapshot and forward).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

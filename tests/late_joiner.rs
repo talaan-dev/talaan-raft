@@ -1,6 +1,5 @@
 //! A member that joins after the log was compacted catches up from a snapshot over HTTP, even
-//! when that snapshot is far larger than axum's default 2 MB body limit (Patrick's HIGH-2: the
-//! snapshot used to be refused with 413, forever).
+//! when that snapshot is far larger than axum's default 2 MB body limit (the snapshot used to be refused with 413, forever).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

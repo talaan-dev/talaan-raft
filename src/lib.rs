@@ -205,7 +205,7 @@ impl Cluster {
     }
 
     /// The release this member reports, and the first release that may take part in certificates
-    /// (the version gate, design 2.11). Without it the gate fails closed: no Revoke, no format-2
+    /// (the version gate). Without it the gate fails closed: no Revoke, no format-2
     /// snapshot, and `add_member` refuses every joiner. Call before `start`; only the first call counts.
     pub fn with_release(self, own: &str, min: &str) -> Self {
         self.shared.access.set_release(own, min);
@@ -431,7 +431,7 @@ impl Cluster {
                 ));
             }
         }
-        // The new window is in the log; a snapshot of it makes the next serve return it (design 9).
+        // The new window is in the log; a snapshot of it makes the next serve return it.
         let _ = raft.trigger().snapshot().await;
         Ok(CompactStep {
             scanned: window,
@@ -749,7 +749,7 @@ pub fn check_spki(pin: &str) -> Result<(), MemberError> {
     }
 }
 
-/// Revoke member `id` (design 2.7): from the moment this commits, every member refuses its traffic.
+/// Revoke member `id`: from the moment this commits, every member refuses its traffic.
 /// Refused while a membership change is pending on the committed config, or while the version gate
 /// does not pass. Idempotent. Run on the leader.
 pub async fn revoke_member(
@@ -768,7 +768,7 @@ pub async fn revoke_member(
         )
     };
     // An uncommitted membership entry can still be rolled back by a leader change; the gate must
-    // not be judged on it (design 2.11).
+    // not be judged on it.
     if effective != committed {
         return Err(MemberError::Refused(
             "a membership change is not committed yet; the Revoke waits for it".into(),

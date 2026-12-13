@@ -1,4 +1,4 @@
-//! T10 (measurement only, no behaviour change): what the openraft leader does when a follower's
+//! Measurement only (no behaviour change): what the openraft leader does when a follower's
 //! Raft route answers 403. Member 1 leads, member 2 is real, member 3 is a stub that answers every
 //! Raft POST with 403 and records when each request arrived. Run with --ignored --nocapture.
 
@@ -44,7 +44,7 @@ async fn real(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "T10 measurement; run explicitly"]
+#[ignore = "measurement; run explicitly"]
 async fn leader_retry_after_403() {
     let t1 = tempfile::tempdir().unwrap();
     let t2 = tempfile::tempdir().unwrap();
@@ -112,15 +112,12 @@ async fn leader_retry_after_403() {
     let m = r1.metrics();
     let leader = openraft::rt::WatchReceiver::borrow_watched(&m).current_leader;
     let hits = log.lock().unwrap().clone();
-    eprintln!(
-        "T10 leader={leader:?} writes={n} stub_requests={}",
-        hits.len()
-    );
+    eprintln!("leader={leader:?} writes={n} stub_requests={}", hits.len());
     let mut prev: Option<Instant> = None;
     for (i, (t, path)) in hits.iter().enumerate() {
         let gap = prev.map(|p| t.duration_since(p).as_millis()).unwrap_or(0);
         eprintln!(
-            "T10 req {i:3} t+{:6}ms gap {gap:6}ms {path}",
+            "req {i:3} t+{:6}ms gap {gap:6}ms {path}",
             t.duration_since(start).as_millis()
         );
         prev = Some(*t);
