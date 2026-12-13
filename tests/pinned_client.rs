@@ -220,7 +220,7 @@ async fn a_pinned_raft_network_refuses_a_root_issued_leaf() {
     );
 }
 
-/// F6 part 1 (T5): a client that dials member `expected` accepts only a server leaf whose URI SAN names
+/// A client that dials member `expected` accepts only a server leaf whose URI SAN names
 /// that member. A certificate for member 9 served at member 2's address is refused, and the same
 /// certificate is accepted for member 9. With no expected id the check is off, as before.
 #[tokio::test]
@@ -244,7 +244,7 @@ async fn a_pinned_client_refuses_a_certificate_for_another_member() {
     assert!(fetch(None).await, "with no expected id the check is off");
 }
 
-/// T5 through the Raft client: a member dialled at another member's address is refused before any
+/// Through the Raft client: a member dialled at another member's address is refused before any
 /// request is sent. The client built for id 2 is refused; the client for id 9 is not.
 #[tokio::test]
 async fn a_pinned_raft_client_names_the_member_it_dials() {

@@ -413,7 +413,7 @@ async fn add_member(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
         Err(r) => return r,
     };
     // The joiner's URL is checked before anything is sent to it. Its release is read before it can
-    // join (design 2.11); a joiner that cannot be asked counts as old, and the add is refused.
+    // join; a joiner that cannot be asked counts as old, and the add is refused.
     if let Some(r) = refuse_http_member(&b.member, s.access.https_only()) {
         return r;
     }

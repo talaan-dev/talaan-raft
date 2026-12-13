@@ -389,7 +389,7 @@ fn departed(
         .collect()
 }
 
-/// The lowest format the committed state needs (design 5, minimal-format rule): 3 once history was
+/// The lowest format the committed state needs: 3 once history was
 /// compacted, else 2 once a Revoke committed, else 1. A writer never writes a higher one.
 fn snapshot_format(revoked: bool, compacted: bool) -> u32 {
     if compacted {
@@ -419,7 +419,7 @@ pub struct StateMachine {
     access: Arc<Access>,
     compactor: Option<Arc<dyn Compactor>>,
     /// Held while a Compact is applied with its `Applied` write, while a build reads `Applied` with
-    /// the scan point (design 6), and while an install runs. The bool is true while a build is
+    /// the scan point, and while an install runs. The bool is true while a build is
     /// pinned: it has read `Applied` and the scan point and pages with the lock released, so a
     /// Compact apply or an install waits on `unpinned`. Events applies never wait.
     lock: Arc<std::sync::Mutex<bool>>,
@@ -634,7 +634,7 @@ impl StateMachine {
     }
 
     /// The `Applied` write for one entry. A Compact is applied here too, so the store's compact and
-    /// the record that says how far it went are one critical section (design 6): a build that holds
+    /// the record that says how far it went are one critical section: a build that holds
     /// the lock reads the two together.
     fn commit_applied(&self, compact: Option<u64>, mut rec: Applied) -> io::Result<Applied> {
         // A Compact waits out a pinned build; Events applies go straight through.
@@ -666,7 +666,7 @@ impl StateMachine {
         Ok(())
     }
 
-    /// Cut this member's history to `cut` in steps of at most a window (design 8). Each step is one
+    /// Cut this member's history to `cut` in steps of at most a window. Each step is one
     /// store transaction, so a crash between steps resumes from the scan point. Never clamps: the
     /// caller checked `cut <= head + 1`, and a step that moves nothing is an error, not a hang.
     fn compact_to(&self, cut: u64) -> io::Result<()> {
@@ -1155,7 +1155,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         // follower is behind, and a format 3 snapshot is only ever made once the gate passed for a cut
         // (the gate is checked on the policy path). A policy build waits when a Revoke is in the
         // snapshot and a member may be too old to read format 2, or when history was cut and a member
-        // may lack a compactor (design 2.11).
+        // may lack a compactor.
         if !force {
             let me = self.clone();
             let read = off(move || {
@@ -1175,7 +1175,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
                 }
                 Err(_) => return None,
             };
-            // A format 2 or 3 snapshot needs every member to read it (design 5, minimal format). A
+            // A format 2 or 3 snapshot needs every member to read it. A
             // format 3 one also needs every member to keep the history the cut removes (a compactor).
             let members = a.membership.membership().nodes().map(|(id, _)| *id);
             let ok = if scanned > 0 {
@@ -1851,7 +1851,7 @@ mod golden {
 #[cfg(test)]
 mod gate_tests {
     //! A policy snapshot that would carry a Revoke waits for the version gate; a forced one never
-    //! waits. The builder says so with `None`, never with an error (design 2.11).
+    //! waits. The builder says so with `None`, never with an error.
     use super::*;
     use crate::Member;
     use openraft::Membership;
@@ -2664,7 +2664,7 @@ mod cut_tests {
 
     #[tokio::test]
     async fn a_removal_alone_does_not_defer_a_policy_snapshot() {
-        // F2: no with_release here, so the release gate would fail for any member. A removal alone
+        // No with_release here, so the release gate would fail for any member. A removal alone
         // is not a reason to wait for it (only a Revoke is).
         let t = tempfile::tempdir().unwrap();
         let store = Arc::new(RedbStore::open(&t.path().join("talaan.redb")).unwrap());

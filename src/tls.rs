@@ -1,4 +1,4 @@
-//! Per-member certificates on the Raft listener (design 2.4): a server config that never resumes
+//! Per-member certificates on the Raft listener: a server config that never resumes
 //! a session, and the identity a verified member certificate carries.
 //!
 //! The listener itself belongs to the server binary. It accepts TLS with [`server_config`], and for
