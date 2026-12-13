@@ -129,7 +129,16 @@ let app = talaan_raft::http::router(raft, secret.clone(), access.clone())
 cuts one window at a time: each window is one `Entry::Compact` log entry (`{"compact":{"before":N}}`), and no window
 moves the scan point more than `COMPACT_WINDOW` (1000) sequence numbers. The leader picks each window and writes it
 into the entry, so every member applies the same cut. It returns `CompactStep { scanned, done }`; call it again
-until `done`.
+until `done`. The call that reaches the cut also asks for one snapshot of the cut; the windows before it are not snapshotted.
+A call reports `done` only once that snapshot is in place. If it is not yet (a trigger declined, or the wait timed out),
+the call returns `done: false` with the same `scanned`; call again with the same cut and it asks again. If the version
+gate is what declined the snapshot, the call is refused as any window is.
+
+Snapshot bodies live in `snapshots.redb`, next to `raft.redb`, in the data directory. A file-level copy (backup or restore)
+must include both files together. The first start after the upgrade builds a snapshot at open from the state the stored
+record describes. While a new body is staged the disk holds about two snapshot bodies at once. A downgrade to 0.7.1 is
+only safe before any compaction cut. If an install fails after its events are stored, the member refuses applies and
+builds until it restarts, which finishes the install.
 
 Each member that takes part needs a `Compactor` (`Cluster::with_compactor`): a trait with `compact(before)` and
 `compacted_scanned()`, backed by the store the `Directory` uses. A cut waits until every member reports a compactor,

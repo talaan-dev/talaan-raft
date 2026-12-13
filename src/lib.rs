@@ -20,6 +20,7 @@ pub mod tls;
 pub use access::{Access, RELEASE_MAX_AGE};
 pub use http::Auth;
 
+use openraft::LogIdOptionExt;
 use openraft::Raft;
 use openraft::network::v2::RaftNetworkV2;
 use openraft::rt::WatchReceiver;
@@ -367,7 +368,8 @@ impl Cluster {
     /// read barrier, it returns `NotLeader` with the leader when known. Refused (not an error in
     /// the cluster) while a membership change is uncommitted, while the version gate does not
     /// pass, or when the read barrier loses quorum or does not settle within 10 s. Call again
-    /// until `done`.
+    /// until `done`. The final call reports `done: false` (with the same `scanned`) while the cut's
+    /// snapshot is not in place yet; call again with the same cut.
     pub async fn compact(&self, before: u64) -> Result<CompactStep, MemberError> {
         let raft = self
             .raft()
@@ -404,25 +406,18 @@ impl Cluster {
             .map_err(|e| MemberError::Refused(e.to_string()))?;
         let cut = before.min(head + 1);
         if scanned >= cut {
-            return Ok(CompactStep {
-                scanned,
-                done: true,
-            });
+            // A retry after an ambiguous final window lands here: the cut's snapshot is ensured here too.
+            // Applied at the start covers the Compact entry, since the scan point already reached the cut.
+            let done = self.cut_snapshot_in_place(raft, None).await?;
+            return Ok(CompactStep { scanned, done });
         }
-        if !self
-            .shared
-            .access
-            .compaction_ok(committed.membership().nodes().map(|(n, _)| *n))
-        {
-            return Err(MemberError::Refused(
-                "the version gate does not pass: a member's release is unknown or older than compaction needs, or a member has no compactor"
-                    .into(),
-            ));
+        if !self.gate_passes(committed.membership().nodes().map(|(n, _)| *n)) {
+            return Err(gate_refusal());
         }
         let window = cut.min(scanned + COMPACT_WINDOW);
         let write = raft.client_write(Entry::Compact(Compact::before(window)));
-        match tokio::time::timeout(self.shared.write_timeout, write).await {
-            Ok(Ok(_)) => {}
+        let entry = match tokio::time::timeout(self.shared.write_timeout, write).await {
+            Ok(Ok(resp)) => resp.log_id.index(),
             Ok(Err(e)) => return Err(member_err(e)),
             Err(_) => {
                 return Err(MemberError::Refused(
@@ -430,14 +425,84 @@ impl Cluster {
                         .into(),
                 ));
             }
+        };
+        let done = window >= cut;
+        if done {
+            // One snapshot for the whole run, once it has reached the cut. Each window is in the log
+            // until then, and a stale snapshot is still served (it is self-contained). The snapshot must
+            // cover this window's own entry, so the wait is for its index.
+            let done = self.cut_snapshot_in_place(raft, Some(entry)).await?;
+            return Ok(CompactStep {
+                scanned: window,
+                done,
+            });
         }
-        // The new window is in the log; a snapshot of it makes the next serve return it.
-        let _ = raft.trigger().snapshot().await;
         Ok(CompactStep {
             scanned: window,
-            done: window >= cut,
+            done: false,
         })
     }
+
+    /// Whether the version gate passes for the committed members (the same test `compact` makes).
+    fn gate_passes(&self, ids: impl IntoIterator<Item = u64>) -> bool {
+        self.shared.access.compaction_ok(ids)
+    }
+
+    /// Makes sure the stored snapshot covers the cut's log `entry` (or, without one, the applied log).
+    /// A trigger can be declined (an install) or absorbed by an older build, so this asks and waits,
+    /// bounded by the write timeout. `Ok(false)`: not in place yet; the caller reports `done: false`
+    /// and the next call with the same cut asks again. A trigger the version gate declined is the
+    /// gate's own refusal.
+    async fn cut_snapshot_in_place(
+        &self,
+        raft: &TalaanRaft,
+        entry: Option<u64>,
+    ) -> Result<bool, MemberError> {
+        let (target, stored, nodes) = {
+            let m = raft.metrics();
+            let m = m.borrow_watched();
+            let nodes: Vec<u64> = m
+                .committed_membership_config
+                .membership()
+                .nodes()
+                .map(|(n, _)| *n)
+                .collect();
+            (entry.or(m.last_applied.index()), m.snapshot.index(), nodes)
+        };
+        let Some(target) = target else {
+            return Ok(true);
+        };
+        if stored.is_some_and(|s| s >= target) {
+            return Ok(true);
+        }
+        raft.trigger()
+            .snapshot()
+            .await
+            .map_err(|e| MemberError::Refused(format!("the snapshot trigger failed: {e}")))?;
+        let in_place = raft
+            .wait(Some(self.shared.write_timeout))
+            .metrics(
+                |m| m.snapshot.index().is_some_and(|s| s >= target),
+                "the cut's snapshot",
+            )
+            .await
+            .is_ok();
+        if in_place {
+            return Ok(true);
+        }
+        if !self.gate_passes(nodes) {
+            return Err(gate_refusal());
+        }
+        Ok(false)
+    }
+}
+
+/// The version gate's refusal (422 to HTTP clients: the CLI retries it for a bounded time).
+fn gate_refusal() -> MemberError {
+    MemberError::Refused(
+        "the version gate does not pass: a member's release is unknown or older than compaction needs, or a member has no compactor"
+            .into(),
+    )
 }
 
 /// What `GET /raft/status` reports.
