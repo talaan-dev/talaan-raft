@@ -220,7 +220,7 @@ struct Applied {
 }
 
 /// The newest snapshot this member built or installed: its meta, head, revoked set and cut. Its
-/// bytes live under `SNAPSHOT_BODY` in the same transaction, so serving never rebuilds them.
+/// bytes live in the bodies database under `body`, so serving never rebuilds them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SnapshotRecord {
     meta: SnapshotMetaOf<TypeConfig>,
@@ -230,10 +230,18 @@ struct SnapshotRecord {
     /// The cut the snapshot's events were compacted to (0: none, formats 1 and 2).
     #[serde(default)]
     compacted_before: u64,
+    /// The key of the bytes in the bodies database (None: no bytes, or a 0.7.1 record).
+    #[serde(default)]
+    body: Option<u64>,
 }
 
-/// The stored bytes of the newest snapshot (see `SnapshotRecord`).
+/// Where a 0.7.1 member kept the snapshot bytes (in raft.redb). Removed when a record is stored.
 const SNAPSHOT_BODY: &str = "snapshot_body";
+
+/// Snapshot bodies, in their own database file: a body write waits only for other body writes,
+/// not for raft.redb's single write transaction, which applies and the log need.
+const BODIES: TableDefinition<u64, &[u8]> = TableDefinition::new("bodies");
+const BODIES_FILE: &str = "snapshots.redb";
 
 /// Written to raft.redb before a snapshot's events go into the directory, removed once
 /// `Applied` and the snapshot record say so. If a member stops in between, `recover` finishes the
@@ -259,6 +267,15 @@ struct Installing {
 /// crash there would.
 #[cfg(test)]
 static FAIL_AFTER_IMPORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Test hook: fail an install after one cut step (once), as a crash between steps would.
+#[cfg(test)]
+static FAIL_AFTER_STEP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Test hook: fail an install after its body is staged and before its record is stored (once).
+#[cfg(test)]
+static FAIL_BEFORE_FINISH: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Test hook: every lib test that calls `install` holds this turn, so `FAIL_AFTER_IMPORT` is only ever
 /// seen by the test that set it.
@@ -419,14 +436,17 @@ pub struct StateMachine {
     access: Arc<Access>,
     compactor: Option<Arc<dyn Compactor>>,
     /// Held while a Compact is applied with its `Applied` write, while a build reads `Applied` with
-    /// the scan point, and while an install runs. The bool is true while a build is
-    /// pinned: it has read `Applied` and the scan point and pages with the lock released, so a
-    /// Compact apply or an install waits on `unpinned`. Events applies never wait.
-    lock: Arc<std::sync::Mutex<bool>>,
-    unpinned: Arc<std::sync::Condvar>,
-    /// True while an install runs in this process. Builds defer on it. A failed install clears it
-    /// on every exit; the `installing` marker stays for restart recovery.
-    busy: Arc<std::sync::atomic::AtomicBool>,
+    /// the scan point, while a build swaps its record, and for each install step and the install's
+    /// finish. `Gate::pinned` is set while a fallback build reads its pages with the lock released:
+    /// a Compact apply or an install step waits on it. `Gate::installing` is set for a whole install:
+    /// a build waits on it. Events applies never wait.
+    lock: Arc<std::sync::Mutex<Gate>>,
+    changed: Arc<std::sync::Condvar>,
+    /// One build at a time: a build stages its body and then swaps the record, and two builds must
+    /// not interleave those steps.
+    build_gate: Arc<std::sync::Mutex<()>>,
+    /// The snapshot bodies (`snapshots.redb`, next to raft.redb).
+    bodies: Arc<Database>,
     /// Test only: each count makes one unpinned try return as if the scan point moved.
     #[cfg(test)]
     moves: Arc<std::sync::atomic::AtomicUsize>,
@@ -437,24 +457,31 @@ pub struct StateMachine {
     /// `build_pinned`).
     #[cfg(test)]
     hook: Arc<std::sync::Mutex<TestHook>>,
+    /// Test only: runs inside a body write, with its transaction open.
+    #[cfg(test)]
+    body_hook: Arc<std::sync::Mutex<TestHook>>,
+    /// Test only: runs in an install after its marker is written, before the import.
+    #[cfg(test)]
+    install_hook: Arc<std::sync::Mutex<TestHook>>,
 }
 
 #[cfg(test)]
 type TestHook = Option<Box<dyn FnOnce() + Send>>;
 
-/// Sets an in-process flag for its scope. It clears on every exit, errors included.
-struct Busy<'a>(&'a std::sync::atomic::AtomicBool);
-
-impl<'a> Busy<'a> {
-    fn set(f: &'a std::sync::atomic::AtomicBool) -> Self {
-        f.store(true, std::sync::atomic::Ordering::SeqCst);
-        Busy(f)
-    }
+/// What the apply lock guards (see `StateMachine::lock`).
+#[derive(Default)]
+struct Gate {
+    pinned: bool,
+    installing: bool,
 }
 
-impl Drop for Busy<'_> {
+/// Clears the in-process install flag on every exit from an install, errors included.
+struct InstallFlag(Arc<std::sync::Mutex<Gate>>, Arc<std::sync::Condvar>);
+
+impl Drop for InstallFlag {
     fn drop(&mut self) {
-        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        lock_guard(&self.0).installing = false;
+        self.1.notify_all();
     }
 }
 
@@ -502,6 +529,8 @@ pub(crate) fn open(
     compactor: Option<Arc<dyn Compactor>>,
 ) -> Result<(LogStore, StateMachine), String> {
     let db = Arc::new(Database::create(path).map_err(|e| e.to_string())?);
+    let bodies =
+        Arc::new(Database::create(path.with_file_name(BODIES_FILE)).map_err(|e| e.to_string())?);
     // This Raft state belongs to one member id. Starting it under another (a changed
     // ordinal_ids mapping, a volume attached to the wrong pod) could make it vote twice.
     // State from before 0.4.1 has no record yet and is taken as this member's.
@@ -524,15 +553,20 @@ pub(crate) fn open(
         dir,
         access: access.clone(),
         compactor,
-        lock: Arc::new(std::sync::Mutex::new(false)),
-        unpinned: Arc::new(std::sync::Condvar::new()),
-        busy: Default::default(),
+        lock: Arc::new(std::sync::Mutex::new(Gate::default())),
+        changed: Arc::new(std::sync::Condvar::new()),
+        build_gate: Default::default(),
+        bodies,
         #[cfg(test)]
         moves: Default::default(),
         #[cfg(test)]
         pinned_builds: Default::default(),
         #[cfg(test)]
         hook: Default::default(),
+        #[cfg(test)]
+        body_hook: Default::default(),
+        #[cfg(test)]
+        install_hook: Default::default(),
     };
     sm.recover(id).map_err(|e| e.to_string())?;
     // A record from before snapshot bytes were stored (0.7.1, phase 1) gets its bytes now, from
@@ -639,7 +673,7 @@ impl StateMachine {
     fn commit_applied(&self, compact: Option<u64>, mut rec: Applied) -> io::Result<Applied> {
         // A Compact waits out a pinned build; Events applies go straight through.
         let _guard = if compact.is_some() {
-            self.lock_unpinned()
+            self.gate(false)
         } else {
             lock_guard(&self.lock)
         };
@@ -657,18 +691,27 @@ impl StateMachine {
         Ok(rec)
     }
 
-    /// Give a record that has no stored bytes its bytes (startup only, see `open`).
+    /// Startup only. Gives a record with no stored bytes its bytes, rebuilt from the state it
+    /// describes (so serving never has to), then drops every body no record names (a stop between
+    /// a body write and its record leaves one).
     fn ensure_snapshot_body(&self) -> io::Result<()> {
         let rec = get_meta::<SnapshotRecord>(&self.db, "snapshot")?;
-        if rec.is_some() && meta_bytes(&self.db, SNAPSHOT_BODY)?.is_none() {
+        if rec.is_some() && self.read_snapshot()?.is_none() {
             self.build()?;
         }
-        Ok(())
+        let keep = get_meta::<SnapshotRecord>(&self.db, "snapshot")?.and_then(|r| r.body);
+        let tx = self.bodies.begin_write().map_err(ioe)?;
+        tx.open_table(BODIES)
+            .map_err(ioe)?
+            .retain(|k, _| Some(k) == keep)
+            .map_err(ioe)?;
+        tx.commit().map_err(ioe)
     }
 
-    /// Cut this member's history to `cut` in steps of at most a window. Each step is one
-    /// store transaction, so a crash between steps resumes from the scan point. Never clamps: the
-    /// caller checked `cut <= head + 1`, and a step that moves nothing is an error, not a hang.
+    /// Cut this member's history to `cut` in steps of at most a window. Each step holds the lock
+    /// and is one store transaction, so a crash between steps resumes from the scan point and a
+    /// build waits for at most one step. Never clamps: the caller checked `cut <= head + 1`, and a
+    /// step that moves nothing is an error, not a hang.
     fn compact_to(&self, cut: u64) -> io::Result<()> {
         if cut == 0 {
             return Ok(());
@@ -679,21 +722,34 @@ impl StateMachine {
             ));
         };
         loop {
-            let s = k.compacted_scanned()?;
-            if s >= cut {
+            let done = {
+                let _gate = self.gate(false);
+                let s = k.compacted_scanned()?;
+                if s >= cut {
+                    true
+                } else {
+                    k.compact((s + COMPACT_WINDOW).min(cut))?;
+                    if k.compacted_scanned()? <= s {
+                        return Err(ioe(format!(
+                            "install step made no progress at scanned {s}, cut {cut}"
+                        )));
+                    }
+                    #[cfg(test)]
+                    if FAIL_AFTER_STEP.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                        return Err(ioe("injected: stopped after a cut step"));
+                    }
+                    false
+                }
+            };
+            if done {
                 return Ok(());
-            }
-            k.compact((s + COMPACT_WINDOW).min(cut))?;
-            if k.compacted_scanned()? <= s {
-                return Err(ioe(format!(
-                    "install step made no progress at scanned {s}, cut {cut}"
-                )));
             }
         }
     }
 }
 
 /// A META value as bytes, without decoding it.
+#[cfg(test)]
 fn meta_bytes(db: &Database, key: &str) -> io::Result<Option<Vec<u8>>> {
     let tx = db.begin_read().map_err(ioe)?;
     let t = match tx.open_table(META) {
@@ -702,6 +758,48 @@ fn meta_bytes(db: &Database, key: &str) -> io::Result<Option<Vec<u8>>> {
         Err(e) => return Err(ioe(e)),
     };
     Ok(t.get(key).map_err(ioe)?.map(|v| v.value().to_vec()))
+}
+
+/// The bytes stored under `key` in the bodies database.
+fn body_bytes(db: &Database, key: u64) -> io::Result<Option<Vec<u8>>> {
+    let tx = db.begin_read().map_err(ioe)?;
+    let t = match tx.open_table(BODIES) {
+        Ok(t) => t,
+        Err(redb::TableError::TableDoesNotExist(_)) => return Ok(None),
+        Err(e) => return Err(ioe(e)),
+    };
+    Ok(t.get(key).map_err(ioe)?.map(|v| v.value().to_vec()))
+}
+
+/// The record and body of a snapshot of `a`, with its events read at `scanned`. Encoding runs
+/// unlocked; the record's `body` is set when the body is staged.
+fn encode_snapshot(
+    a: Applied,
+    scanned: u64,
+    events: Vec<DirectoryEvent>,
+) -> io::Result<(SnapshotRecord, Vec<u8>)> {
+    let format = snapshot_format(!a.revoked.is_empty() || !a.removed.is_empty(), scanned > 0);
+    let cut = if format == 3 { scanned } else { 0 };
+    let body = encode(a.head, format, cut, &a.revoked, &a.removed, events)?;
+    let rec = SnapshotRecord {
+        meta: SnapshotMetaOf::<TypeConfig> {
+            last_log_id: a.log_id,
+            last_membership: a.membership,
+        },
+        head: a.head,
+        revoked: a.revoked,
+        compacted_before: cut,
+        body: None,
+    };
+    Ok((rec, body))
+}
+
+/// What `store_record` did with a staged snapshot.
+enum Stored {
+    /// The record now names the staged body; the previous body (if any) is unreferenced.
+    Yes(Option<u64>),
+    /// A newer snapshot is already stored: the staged body is unreferenced.
+    Newer,
 }
 
 async fn blocking<T: Send + 'static>(
@@ -730,11 +828,10 @@ impl StateMachine {
         meta: SnapshotMetaOf<TypeConfig>,
         snapshot: Cursor<Vec<u8>>,
     ) -> io::Result<()> {
-        let _busy = Busy::set(&self.busy);
         let data = decode(snapshot.get_ref())?;
-        // Held to the end: a build that runs beside the install waits for it (and never reads the
-        // half-compacted directory), and the install is one step to every other reader.
-        let _install = self.lock_unpinned();
+        // Builds wait for this install, so none reads the directory while it is half installed. The
+        // flag clears on every exit.
+        let _flag = self.begin_install();
         let have = head(&self.dir)?;
         if have > data.head {
             return Err(ioe("snapshot is older than this member's directory"));
@@ -816,6 +913,15 @@ impl StateMachine {
                 compacted_before: cut,
             },
         )?;
+        #[cfg(test)]
+        {
+            let hook = self.install_hook.lock().unwrap().take();
+            if let Some(f) = hook {
+                f();
+            }
+        }
+        // Without the apply lock: the import is one atomic store transaction, and a build waits on
+        // the install flag instead.
         // All or nothing (talaan-core `replicate_batch`, with an atomic store): a member that
         // stops during an install restarts with either none or all of them (see `recover`).
         if let Err(e) = self.dir.replicate_batch(&events) {
@@ -840,18 +946,16 @@ impl StateMachine {
             )));
         }
         self.compact_to(cut)?;
-        self.finish_install(
-            &meta,
-            now,
-            data_revoked,
-            data_removed,
-            cut,
-            Some(snapshot.into_inner()),
-        )
+        let key = self.stage_body(snapshot.get_ref())?;
+        #[cfg(test)]
+        if FAIL_BEFORE_FINISH.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(ioe("injected: stopped after the body was staged"));
+        }
+        self.finish_install(&meta, now, data_revoked, data_removed, cut, Some(key))
     }
 
-    /// Record an installed snapshot (`Applied`, the snapshot record and its bytes) and drop the
-    /// marker, in one write: a member that stops here finds either the marker or the finished install.
+    /// Record an installed snapshot (`Applied`, the snapshot record and the marker's removal) in one
+    /// write under the lock. A member that stops before it finds the marker and finishes again.
     /// `body` None (a restart finishing an install): the bytes are rebuilt from the state at open.
     fn finish_install(
         &self,
@@ -860,7 +964,7 @@ impl StateMachine {
         revoked: BTreeSet<u64>,
         removed: BTreeSet<u64>,
         compacted_before: u64,
-        body: Option<Vec<u8>>,
+        body: Option<u64>,
     ) -> io::Result<()> {
         let a = Applied {
             log_id: meta.last_log_id,
@@ -874,31 +978,39 @@ impl StateMachine {
             head: now,
             revoked: revoked.clone(),
             compacted_before,
+            body,
         };
         if compacted_before > 0 {
             self.access.set_cut();
         }
-        let tx = self.db.begin_write().map_err(ioe)?;
-        {
-            let mut t = tx.open_table(META).map_err(ioe)?;
-            t.insert("applied", serde_json::to_vec(&a).map_err(ioe)?.as_slice())
+        let prev = {
+            let _gate = self.gate(false);
+            let tx = self.db.begin_write().map_err(ioe)?;
+            let prev = {
+                let mut t = tx.open_table(META).map_err(ioe)?;
+                let prev = t
+                    .get("snapshot")
+                    .map_err(ioe)?
+                    .and_then(|v| serde_json::from_slice::<SnapshotRecord>(v.value()).ok())
+                    .and_then(|r| r.body);
+                t.insert("applied", serde_json::to_vec(&a).map_err(ioe)?.as_slice())
+                    .map_err(ioe)?;
+                t.insert(
+                    "snapshot",
+                    serde_json::to_vec(&rec).map_err(ioe)?.as_slice(),
+                )
                 .map_err(ioe)?;
-            t.insert(
-                "snapshot",
-                serde_json::to_vec(&rec).map_err(ioe)?.as_slice(),
-            )
-            .map_err(ioe)?;
-            match &body {
-                Some(b) => t.insert(SNAPSHOT_BODY, b.as_slice()).map_err(ioe)?,
-                None => t.remove(SNAPSHOT_BODY).map_err(ioe)?,
+                t.remove(SNAPSHOT_BODY).map_err(ioe)?;
+                t.remove("installing").map_err(ioe)?;
+                prev
             };
-            t.remove("installing").map_err(ioe)?;
-        }
-        tx.commit().map_err(ioe)?;
-        self.access.set_committed(&a.membership);
-        self.access.replace_revoked(revoked);
-        self.access.replace_removed(removed);
-        Ok(())
+            tx.commit().map_err(ioe)?;
+            self.access.set_committed(&a.membership);
+            self.access.replace_revoked(revoked);
+            self.access.replace_removed(removed);
+            prev
+        };
+        self.prune_body(prev)
     }
 
     fn clear_installing(&self) -> io::Result<()> {
@@ -917,6 +1029,7 @@ impl StateMachine {
     /// id) cannot happen. A cut that lands during the pages restarts the build. Only storage errors
     /// are returned.
     fn build(&self) -> io::Result<SnapshotOf<TypeConfig, Cursor<Vec<u8>>>> {
+        let _one = lock_guard(&self.build_gate);
         for _ in 0..BUILD_TRIES {
             if let Some(snap) = self.build_once()? {
                 return Ok(snap);
@@ -933,18 +1046,25 @@ impl StateMachine {
         Ok((a, self.scanned()?))
     }
 
-    /// Takes the lock once no build is pinned. Installs and Compact applies come through here.
-    fn lock_unpinned(&self) -> std::sync::MutexGuard<'_, bool> {
+    /// Waits out a pinned build and an install, then takes the lock. A build's read and final check
+    /// use this, and so do an install's steps and finish (`wait_install` false: only the pin).
+    fn gate(&self, wait_install: bool) -> std::sync::MutexGuard<'_, Gate> {
         let mut g = lock_guard(&self.lock);
-        while *g {
-            g = self.unpinned.wait(g).unwrap_or_else(|p| p.into_inner());
+        while g.pinned || (wait_install && g.installing) {
+            g = self.changed.wait(g).unwrap_or_else(|p| p.into_inner());
         }
         g
     }
 
-    /// Pages and encodes the snapshot at `(a, scanned)`. `Ok(None)`: the scan point moved during the
-    /// pages (only possible unpinned).
-    fn encode_at(&self, a: Applied, scanned: u64) -> io::Result<Option<(SnapshotRecord, Vec<u8>)>> {
+    /// Marks an install running in this process. It waits out a pinned build first.
+    fn begin_install(&self) -> InstallFlag {
+        self.gate(false).installing = true;
+        InstallFlag(self.lock.clone(), self.changed.clone())
+    }
+
+    /// The kept events up to `a.head`, read at `scanned`. `Ok(None)`: the scan point moved during
+    /// the reads (only possible unpinned).
+    fn pages_at(&self, a: &Applied, scanned: u64) -> io::Result<Option<Vec<DirectoryEvent>>> {
         // A cut past head + 1 is never a valid pairing (a follower refuses it). The consistent read
         // makes it impossible, so it is an error, not a retry.
         if scanned > a.head + 1 {
@@ -953,48 +1073,101 @@ impl StateMachine {
                 a.head
             )));
         }
-        let Some(events) = self.kept_upto(a.head, scanned)? else {
-            return Ok(None);
-        };
-        let format = snapshot_format(!a.revoked.is_empty() || !a.removed.is_empty(), scanned > 0);
-        let cut = if format == 3 { scanned } else { 0 };
-        let body = encode(a.head, format, cut, &a.revoked, &a.removed, events)?;
-        let rec = SnapshotRecord {
-            meta: SnapshotMetaOf::<TypeConfig> {
-                last_log_id: a.log_id,
-                last_membership: a.membership,
-            },
-            head: a.head,
-            revoked: a.revoked,
-            compacted_before: cut,
-        };
-        Ok(Some((rec, body)))
+        self.kept_upto(a.head, scanned)
     }
 
-    /// Writes the record and its body, unless a newer snapshot is already stored. The caller holds
-    /// the build's exclusion (the lock for an unpinned build, the pin otherwise).
-    fn store_snapshot(&self, rec: &SnapshotRecord, body: &[u8]) -> io::Result<()> {
+    /// Writes `body` in its own transaction in the bodies database and returns its key. Nothing
+    /// refers to it until `store_record` does.
+    fn stage_body(&self, body: &[u8]) -> io::Result<u64> {
+        let tx = self.bodies.begin_write().map_err(ioe)?;
+        #[cfg(test)]
+        {
+            let hook = self.body_hook.lock().unwrap().take();
+            if let Some(f) = hook {
+                f();
+            }
+        }
+        let key = {
+            let mut t = tx.open_table(BODIES).map_err(ioe)?;
+            let key = t.last().map_err(ioe)?.map_or(1, |(k, _)| k.value() + 1);
+            t.insert(key, body).map_err(ioe)?;
+            key
+        };
+        tx.commit().map_err(ioe)?;
+        Ok(key)
+    }
+
+    /// Deletes a body that no record names any more.
+    fn prune_body(&self, key: Option<u64>) -> io::Result<()> {
+        let Some(key) = key else { return Ok(()) };
+        let tx = self.bodies.begin_write().map_err(ioe)?;
+        {
+            let mut t = tx.open_table(BODIES).map_err(ioe)?;
+            t.remove(key).map_err(ioe)?;
+        }
+        tx.commit().map_err(ioe)
+    }
+
+    /// After a record decision: the body that lost its record goes, or the staged body that never
+    /// got one.
+    fn settle(&self, out: Stored, key: u64) -> io::Result<()> {
+        match out {
+            // A key is reused when the bodies table has no rows left: the previous record's key
+            // can then be the staged body's own key, and that body must stay.
+            Stored::Yes(prev) if prev != Some(key) => self.prune_body(prev),
+            Stored::Yes(_) => Ok(()),
+            Stored::Newer => self.prune_body(Some(key)),
+        }
+    }
+
+    /// The newest stored snapshot and its bytes. A swap moves the record before it prunes the old
+    /// body, so a read that loses that race reads the record again.
+    fn read_snapshot(&self) -> io::Result<Option<(SnapshotRecord, Vec<u8>)>> {
+        for _ in 0..3 {
+            let Some(rec) = get_meta::<SnapshotRecord>(&self.db, "snapshot")? else {
+                return Ok(None);
+            };
+            let Some(key) = rec.body else {
+                return Ok(None);
+            };
+            if let Some(bytes) = body_bytes(&self.bodies, key)? {
+                return Ok(Some((rec, bytes)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Points the record at a staged body, unless a newer snapshot is already stored. The caller
+    /// holds the lock. This is the only write a build makes to raft.redb, and it is small.
+    fn store_record(&self, mut rec: SnapshotRecord, key: u64) -> io::Result<Stored> {
         // Builds run beside installs: never replace a newer record with this older one. Read and
         // write in one transaction, and compare log ids (the head does not move on a Compact).
         let tx = self.db.begin_write().map_err(ioe)?;
-        {
+        let out = {
             let mut t = tx.open_table(META).map_err(ioe)?;
-            let newer = t
+            let cur = t
                 .get("snapshot")
                 .map_err(ioe)?
-                .and_then(|v| serde_json::from_slice::<SnapshotRecord>(v.value()).ok())
-                .is_some_and(|cur| {
-                    cur.meta.last_log_id.map(|l| l.index())
-                        > rec.meta.last_log_id.map(|l| l.index())
-                });
-            if !newer {
-                t.insert("snapshot", serde_json::to_vec(rec).map_err(ioe)?.as_slice())
-                    .map_err(ioe)?;
-                t.insert(SNAPSHOT_BODY, body).map_err(ioe)?;
+                .and_then(|v| serde_json::from_slice::<SnapshotRecord>(v.value()).ok());
+            let newer = cur.as_ref().is_some_and(|c| {
+                c.meta.last_log_id.map(|l| l.index()) > rec.meta.last_log_id.map(|l| l.index())
+            });
+            if newer {
+                Stored::Newer
+            } else {
+                rec.body = Some(key);
+                t.insert(
+                    "snapshot",
+                    serde_json::to_vec(&rec).map_err(ioe)?.as_slice(),
+                )
+                .map_err(ioe)?;
+                // A 0.7.1 body is not served any more; keeping it would waste the space.
+                t.remove(SNAPSHOT_BODY).map_err(ioe)?;
+                Stored::Yes(cur.and_then(|c| c.body))
             }
-        }
+        };
         tx.commit().map_err(ioe)?;
-        Ok(())
+        Ok(out)
     }
 
     /// One unpinned build. The lock is held only for the read and the final check; pages and
@@ -1006,7 +1179,7 @@ impl StateMachine {
             return Ok(None);
         }
         let (a, scanned) = {
-            let _read = self.lock_unpinned();
+            let _read = self.gate(true);
             self.applied_and_scanned()?
         };
         #[cfg(test)]
@@ -1016,57 +1189,77 @@ impl StateMachine {
                 f();
             }
         }
-        let Some((rec, body)) = self.encode_at(a, scanned)? else {
+        let Some(events) = self.pages_at(&a, scanned)? else {
             return Ok(None);
         };
-        {
+        let (rec, body) = encode_snapshot(a, scanned, events)?;
+        let (meta, key) = (rec.meta.clone(), self.stage_body(&body)?);
+        let out = {
             // The final check: no Compact since the read (the scan point is the only thing that says so).
-            let _final = self.lock_unpinned();
-            if self.scanned()? != scanned {
-                return Ok(None);
+            let _final = self.gate(true);
+            if self.scanned()? == scanned {
+                Some(self.store_record(rec, key)?)
+            } else {
+                None
             }
-            self.store_snapshot(&rec, &body)?;
+        };
+        match out {
+            None => {
+                self.prune_body(Some(key))?;
+                Ok(None)
+            }
+            Some(out) => {
+                self.settle(out, key)?;
+                Ok(Some(SnapshotOf::<TypeConfig, Cursor<Vec<u8>>> {
+                    meta,
+                    snapshot: Cursor::new(body),
+                }))
+            }
         }
-        Ok(Some(SnapshotOf::<TypeConfig, Cursor<Vec<u8>>> {
-            meta: rec.meta,
-            snapshot: Cursor::new(body),
-        }))
     }
 
-    /// The fallback once the tries run out: the scan point is pinned while the pages run. The lock
-    /// is held only to read and to set the pin. A Compact apply or an install waits for the pin;
-    /// Events applies keep flowing, so the stall is at most one build's pages.
+    /// The fallback once the tries run out: the scan point is pinned while the pages are read. The
+    /// lock is held only to read and to set the pin. A Compact apply or an install step waits for the
+    /// pin; Events applies keep flowing, so the stall is at most one build's pages. Encoding and the
+    /// body write run after the pin is released (the record swap checks log ids).
     fn build_pinned(&self) -> io::Result<SnapshotOf<TypeConfig, Cursor<Vec<u8>>>> {
         struct Unpin<'a>(&'a StateMachine);
         impl Drop for Unpin<'_> {
             fn drop(&mut self) {
-                *lock_guard(&self.0.lock) = false;
-                self.0.unpinned.notify_all();
+                lock_guard(&self.0.lock).pinned = false;
+                self.0.changed.notify_all();
             }
         }
         let (a, scanned) = {
-            let mut pin = self.lock_unpinned();
+            let mut gate = self.gate(true);
             let read = self.applied_and_scanned()?;
-            *pin = true;
+            gate.pinned = true;
             read
         };
-        let _unpin = Unpin(self);
-        #[cfg(test)]
-        self.pinned_builds
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        #[cfg(test)]
-        {
-            let hook = self.hook.lock().unwrap().take();
-            if let Some(f) = hook {
-                f();
+        let events = {
+            let _unpin = Unpin(self);
+            #[cfg(test)]
+            self.pinned_builds
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            #[cfg(test)]
+            {
+                let hook = self.hook.lock().unwrap().take();
+                if let Some(f) = hook {
+                    f();
+                }
             }
-        }
-        let (rec, body) = self
-            .encode_at(a, scanned)?
-            .ok_or_else(|| ioe("the scan point moved while the build was pinned"))?;
-        self.store_snapshot(&rec, &body)?;
+            self.pages_at(&a, scanned)?
+                .ok_or_else(|| ioe("the scan point moved while the build was pinned"))?
+        };
+        let (rec, body) = encode_snapshot(a, scanned, events)?;
+        let (meta, key) = (rec.meta.clone(), self.stage_body(&body)?);
+        let out = {
+            let _final = self.gate(true);
+            self.store_record(rec, key)?
+        };
+        self.settle(out, key)?;
         Ok(SnapshotOf::<TypeConfig, Cursor<Vec<u8>>> {
-            meta: rec.meta,
+            meta,
             snapshot: Cursor::new(body),
         })
     }
@@ -1160,7 +1353,7 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             let me = self.clone();
             let read = off(move || {
                 // An install in progress holds the lock: defer rather than wait for it here.
-                if me.busy.load(std::sync::atomic::Ordering::SeqCst) {
+                if lock_guard(&me.lock).installing {
                     return Ok(None);
                 }
                 let a: Applied = get_meta(&me.db, "applied")?.unwrap_or_default();
@@ -1216,21 +1409,15 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
         &mut self,
     ) -> Result<Option<SnapshotOf<TypeConfig, Self::SnapshotData>>, io::Error> {
         let me = self.clone();
-        off(move || {
-            let Some(rec) = get_meta::<SnapshotRecord>(&me.db, "snapshot")? else {
-                return Ok(None);
-            };
-            // No stored bytes: openraft asks the builder for a new one (`open` repairs a record that
-            // lacks bytes, so this is only a record that was never written).
-            let Some(body) = meta_bytes(&me.db, SNAPSHOT_BODY)? else {
-                return Ok(None);
-            };
-            Ok(Some(SnapshotOf::<TypeConfig, Cursor<Vec<u8>>> {
+        // No stored bytes: openraft asks the builder for a new one (`open` repairs a record that
+        // lacks bytes, so this is only a record that was never written).
+        let read = off(move || me.read_snapshot()).await?;
+        Ok(
+            read.map(|(rec, body)| SnapshotOf::<TypeConfig, Cursor<Vec<u8>>> {
                 meta: rec.meta,
                 snapshot: Cursor::new(body),
-            }))
-        })
-        .await
+            }),
+        )
     }
 }
 
@@ -1431,7 +1618,7 @@ mod install_tests {
             marker(&sm).is_some(),
             "the marker stays for restart recovery"
         );
-        assert!(!sm.busy.load(Ordering::SeqCst), "no install is in flight");
+        assert!(!lock_guard(&sm.lock).installing, "no install is in flight");
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut sm = sm;
         assert!(
@@ -2076,7 +2263,7 @@ mod cut_tests {
     }
 
     fn body_of(sm: &StateMachine) -> Vec<u8> {
-        meta_bytes(&sm.db, SNAPSHOT_BODY).unwrap().unwrap()
+        sm.read_snapshot().unwrap().unwrap().1
     }
 
     /// The events a store holds, as a comparable value.
@@ -2412,11 +2599,16 @@ mod cut_tests {
         ls.commit_batch(evs).unwrap();
         set_applied(&lsm, head);
         lsm.build().unwrap();
-        // A record from before the bytes were stored: the record without its body.
-        let tx = lsm.db.begin_write().unwrap();
-        tx.open_table(META).unwrap().remove(SNAPSHOT_BODY).unwrap();
+        // A record whose body is gone: the record without its bytes.
+        let key = get_meta::<SnapshotRecord>(&lsm.db, "snapshot")
+            .unwrap()
+            .unwrap()
+            .body
+            .unwrap();
+        let tx = lsm.bodies.begin_write().unwrap();
+        tx.open_table(BODIES).unwrap().remove(key).unwrap();
         tx.commit().unwrap();
-        assert!(meta_bytes(&lsm.db, SNAPSHOT_BODY).unwrap().is_none());
+        assert!(lsm.read_snapshot().unwrap().is_none());
         drop(lsm);
 
         let reopened = open_member(
@@ -2426,7 +2618,7 @@ mod cut_tests {
             Arc::new(Access::new(1)),
         );
         assert!(
-            meta_bytes(&reopened.db, SNAPSHOT_BODY).unwrap().is_some(),
+            reopened.read_snapshot().unwrap().is_some(),
             "rebuilt at open"
         );
         assert_eq!(decode(&body_of(&reopened)).unwrap().head, head);
@@ -3013,7 +3205,7 @@ mod cut_tests {
             (install.join().unwrap(), builder.join().unwrap())
         });
         eprintln!(
-            "install (lock held end to end, {head} events, 3 windows): {install_took:?}; {builds} builds beside it"
+            "install ({head} events, 3 windows): {install_took:?}; {builds} builds beside it"
         );
         assert_eq!(
             kept(&fs),
@@ -3021,5 +3213,151 @@ mod cut_tests {
             "the follower holds the leader's kept history"
         );
         assert_eq!(fs.compacted_scanned().unwrap(), 2100);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_body_write_does_not_stall_an_events_apply() {
+        // The body write is parked inside its own transaction. An Events apply writes raft.redb, so
+        // it goes through while the body write waits.
+        let t = tempfile::tempdir().unwrap();
+        let (store, sm) = fresh(t.path());
+        store.commit_batch(history(30)).unwrap();
+        set_applied(&sm, 20);
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        *sm.body_hook.lock().unwrap() = Some(Box::new(move || {
+            parked_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+        }));
+        let build_sm = sm.clone();
+        let build = tokio::task::spawn_blocking(move || build_sm.build().unwrap());
+        tokio::task::spawn_blocking(move || parked_rx.recv().unwrap())
+            .await
+            .unwrap();
+        let mut apply_sm = sm.clone();
+        let stream = futures_util::stream::iter(vec![Ok::<_, io::Error>((
+            entry(21, serde_json::json!([])),
+            None,
+        ))]);
+        let applied = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            openraft::storage::RaftStateMachine::apply(&mut apply_sm, stream),
+        )
+        .await;
+        // Release the write before asserting, so a failure does not leave the build parked.
+        go_tx.send(()).unwrap();
+        build.await.unwrap();
+        applied
+            .expect("an Events apply waited for the snapshot body write")
+            .unwrap();
+    }
+
+    #[test]
+    fn a_build_beside_a_parked_install_waits_and_then_sees_the_installed_state() {
+        let _turn = INSTALL_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        // The import runs without the apply lock. A build started while it is parked waits for the
+        // install, then builds the installed state, never the half-installed one.
+        let evs = history(2500);
+        let head = evs.len() as u64;
+        let t = tempfile::tempdir().unwrap();
+        let (ls, lsm) = fresh(&t.path().join("leader"));
+        ls.commit_batch(evs).unwrap();
+        set_applied(&lsm, head);
+        ls.compact(2100).unwrap();
+        let bytes = lsm.build().unwrap().snapshot.get_ref().clone();
+        let leader_kept = kept(&ls);
+
+        let (fs, fsm) = fresh(&t.path().join("follower"));
+        let (parked_tx, parked_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let (lock_tx, lock_rx) = std::sync::mpsc::channel::<bool>();
+        let lock = fsm.lock.clone();
+        *fsm.install_hook.lock().unwrap() = Some(Box::new(move || {
+            lock_tx.send(lock.try_lock().is_ok()).unwrap();
+            parked_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+        }));
+        let install_sm = fsm.clone();
+        let install =
+            std::thread::spawn(move || install_sm.install(Default::default(), Cursor::new(bytes)));
+        parked_rx.recv().unwrap();
+        assert!(
+            lock_rx.recv().unwrap(),
+            "the import runs without the apply lock"
+        );
+        let build_sm = fsm.clone();
+        let (built_tx, built_rx) = std::sync::mpsc::channel::<()>();
+        let build = std::thread::spawn(move || {
+            let snap = build_sm.build().unwrap();
+            built_tx.send(()).unwrap();
+            snap
+        });
+        assert!(
+            built_rx
+                .recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "a build waits for the install"
+        );
+        go_tx.send(()).unwrap();
+        install.join().unwrap().unwrap();
+        let snap = build.join().unwrap();
+        let d = decode(&snap.snapshot.get_ref().clone()).unwrap();
+        assert_eq!(
+            (d.head, d.compacted_before),
+            (head, 2100),
+            "the build sees the installed state"
+        );
+        assert_eq!(kept(&fs), leader_kept);
+    }
+
+    #[test]
+    fn a_stop_between_steps_or_before_the_record_is_finished_at_restart() {
+        let _turn = INSTALL_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        // Each stop leaves the install's marker. The restart finishes it: the steps resume from the
+        // scan point, and the record is written from the state.
+        let evs = history(2500);
+        let head = evs.len() as u64;
+        let t = tempfile::tempdir().unwrap();
+        let (ls, lsm) = fresh(&t.path().join("leader"));
+        ls.commit_batch(evs).unwrap();
+        set_applied(&lsm, head);
+        ls.compact(2100).unwrap();
+        let bytes = lsm.build().unwrap().snapshot.get_ref().clone();
+        let leader_kept = kept(&ls);
+
+        for before_record in [false, true] {
+            let root = t.path().join(if before_record {
+                "before-record"
+            } else {
+                "between-steps"
+            });
+            let (fs, fsm) = fresh(&root);
+            if before_record {
+                FAIL_BEFORE_FINISH.store(true, std::sync::atomic::Ordering::SeqCst);
+            } else {
+                FAIL_AFTER_STEP.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let r = fsm.install(Default::default(), Cursor::new(bytes.clone()));
+            FAIL_BEFORE_FINISH.store(false, std::sync::atomic::Ordering::SeqCst);
+            FAIL_AFTER_STEP.store(false, std::sync::atomic::Ordering::SeqCst);
+            assert!(
+                r.is_err(),
+                "the injected stop (before record: {before_record})"
+            );
+            drop(fsm);
+            let sm = open_member(
+                &root,
+                &fs,
+                Some(Arc::new(Cut(fs.clone()))),
+                Arc::new(Access::new(1)),
+            );
+            assert!(
+                meta_bytes(&sm.db, "installing").unwrap().is_none(),
+                "the install is finished at restart"
+            );
+            assert_eq!(kept(&fs), leader_kept);
+            assert_eq!(fs.compacted_scanned().unwrap(), 2100);
+            assert_eq!(decode(&body_of(&sm)).unwrap().head, head);
+        }
     }
 }

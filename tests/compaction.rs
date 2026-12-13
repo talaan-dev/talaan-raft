@@ -1,6 +1,7 @@
 //! A cluster cuts its history in windows: one `Compact` entry per window, cut by the leader and
 //! applied by every member. One member here, so the windows and their refusals are what is tested.
 
+use openraft::rt::WatchReceiver;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -175,4 +176,46 @@ async fn windows_chain_to_the_cut_past_one_window() {
         before,
         "the chain leaves every state from the cut on"
     );
+}
+
+/// The index of the newest snapshot this member has built, if any.
+fn snapshot_index(raft: &TalaanRaft) -> Option<u64> {
+    let m = raft.metrics();
+    let m = m.borrow_watched();
+    m.snapshot.as_ref().map(|l| l.index())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_snapshots_once_when_it_reaches_the_cut() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, cluster, store, raft) = start(tmp.path(), true).await;
+    add_people(&dir, 0, 1_050).await;
+    let cut = store.head().unwrap() - 20;
+    let before = snapshot_index(&raft);
+
+    // A window short of the cut is not a snapshot: the run is still going.
+    let first = cluster.compact(cut).await.unwrap();
+    assert!(!first.done);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(snapshot_index(&raft), before, "no snapshot per window");
+
+    // The window that reaches the cut triggers the run's one snapshot.
+    let second = cluster.compact(cut).await.unwrap();
+    assert!(second.done);
+    let target = {
+        let m = raft.metrics();
+        let m = m.borrow_watched();
+        m.last_applied.as_ref().map_or(0, |l| l.index())
+    };
+    let began = Instant::now();
+    loop {
+        if snapshot_index(&raft).is_some_and(|i| i >= target) {
+            break;
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(20),
+            "no snapshot covers the finished run"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }

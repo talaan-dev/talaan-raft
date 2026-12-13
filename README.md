@@ -129,7 +129,7 @@ let app = talaan_raft::http::router(raft, secret.clone(), access.clone())
 cuts one window at a time: each window is one `Entry::Compact` log entry (`{"compact":{"before":N}}`), and no window
 moves the scan point more than `COMPACT_WINDOW` (1000) sequence numbers. The leader picks each window and writes it
 into the entry, so every member applies the same cut. It returns `CompactStep { scanned, done }`; call it again
-until `done`.
+until `done`. The call that reaches the cut also asks for one snapshot of the cut; the windows before it are not snapshotted.
 
 Each member that takes part needs a `Compactor` (`Cluster::with_compactor`): a trait with `compact(before)` and
 `compacted_scanned()`, backed by the store the `Directory` uses. A cut waits until every member reports a compactor,

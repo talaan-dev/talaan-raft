@@ -431,11 +431,15 @@ impl Cluster {
                 ));
             }
         }
-        // The new window is in the log; a snapshot of it makes the next serve return it.
-        let _ = raft.trigger().snapshot().await;
+        let done = window >= cut;
+        if done {
+            // One snapshot for the whole run, once it has reached the cut. Each window is in the log
+            // until then, and a stale snapshot is still served (it is self-contained).
+            let _ = raft.trigger().snapshot().await;
+        }
         Ok(CompactStep {
             scanned: window,
-            done: window >= cut,
+            done,
         })
     }
 }

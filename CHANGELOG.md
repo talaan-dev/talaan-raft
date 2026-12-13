@@ -6,6 +6,13 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- Writing a snapshot no longer holds up applies for as long as the snapshot takes to write. Applies now wait
+  only for the short final step that records the snapshot.
+- A snapshot install no longer holds the apply lock for the whole import. Snapshot builds wait for an install to
+  finish, so none reads a half-installed directory.
+- `Cluster::compact` takes one snapshot when a compaction run reaches its cut, not one after every window.
+
 ## [0.7.1] - 2026-12-12
 
 ### Changed
