@@ -1081,7 +1081,7 @@ impl StateMachine {
             self.access.replace_removed(removed);
             prev
         };
-        self.prune_body(prev.filter(|p| Some(*p) != body))
+        self.prune_body(prev)
     }
 
     fn clear_installing(&self) -> io::Result<()> {
@@ -1197,10 +1197,7 @@ impl StateMachine {
     /// got one.
     fn settle(&self, out: Stored, key: u64) -> io::Result<()> {
         match out {
-            // A key is reused when the bodies table has no rows left: the previous record's key
-            // can then be the staged body's own key, and that body must stay.
-            Stored::Yes(prev) if prev != Some(key) => self.prune_body(prev),
-            Stored::Yes(_) => Ok(()),
+            Stored::Yes(prev) => self.prune_body(prev),
             Stored::Newer => self.prune_body(Some(key)),
         }
     }
@@ -3553,5 +3550,35 @@ mod cut_tests {
         rec.head += 1;
         put_meta(&sm.db, "snapshot", &rec).unwrap();
         assert!(sm.read_snapshot().unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_poisoned_install_refuses_an_apply_until_restart() {
+        let t = tempfile::tempdir().unwrap();
+        let (ls, lsm) = fresh(&t.path().join("leader"));
+        ls.commit_batch(history(30)).unwrap();
+        set_applied(&lsm, 30);
+        let snap = lsm.build().unwrap();
+        let (meta, body) = (snap.meta.clone(), snap.snapshot.get_ref().clone());
+
+        let (_fs, mut fsm) = fresh(&t.path().join("follower"));
+        {
+            // The install is sync; the turn (a std lock) is not held across the await below.
+            let _turn = INSTALL_TURN.lock().unwrap_or_else(|e| e.into_inner());
+            fsm.fail_before_finish
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(
+                fsm.install(meta, Cursor::new(body)).is_err(),
+                "the injected stop"
+            );
+        }
+
+        let stream = futures_util::stream::iter(vec![Ok::<_, io::Error>((
+            entry(31, serde_json::json!([])),
+            None,
+        ))]);
+        let applied = openraft::storage::RaftStateMachine::apply(&mut fsm, stream).await;
+        let err = applied.expect_err("an apply ran on a half-installed state");
+        assert!(err.to_string().contains("restart"), "{err}");
     }
 }

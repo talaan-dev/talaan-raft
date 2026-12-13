@@ -21,8 +21,8 @@ All notable changes to this project are documented here. The format follows
 - An install that fails after its events are stored refuses applies and builds until the member restarts, which
   finishes the install.
 - `Cluster::compact` takes one snapshot when a compaction run reaches its cut, not one after every window. A call
-  that reports `done` returns once the snapshot of the cut is in place; if it is not, the call is `Refused` and the
-  same cut is called again.
+  that reports `done` returns once the snapshot of the cut is in place; until then it reports `done: false` with the
+  same `scanned`, and the same cut is called again. A snapshot the version gate declined is refused as windows are.
 
 ## [0.7.1] - 2026-12-12
 
