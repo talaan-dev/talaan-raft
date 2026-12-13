@@ -6,12 +6,23 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Snapshot bodies are stored in `snapshots.redb`, next to `raft.redb`, in the data directory. A file-level copy
+  (backup or restore) must include `raft.redb` and `snapshots.redb` together.
+- The first start after the upgrade builds a snapshot at open, from the state the stored record describes. While a
+  new body is staged, the disk holds about two snapshot bodies at once.
+- A downgrade to 0.7.1 is only safe before any compaction cut.
+
 ### Fixed
 - Writing a snapshot no longer holds up applies for as long as the snapshot takes to write. Applies now wait
   only for the short final step that records the snapshot.
 - A snapshot install no longer holds the apply lock for the whole import. Snapshot builds wait for an install to
   finish, so none reads a half-installed directory.
-- `Cluster::compact` takes one snapshot when a compaction run reaches its cut, not one after every window.
+- An install that fails after its events are stored refuses applies and builds until the member restarts, which
+  finishes the install.
+- `Cluster::compact` takes one snapshot when a compaction run reaches its cut, not one after every window. A call
+  that reports `done` returns once the snapshot of the cut is in place; if it is not, the call is `Refused` and the
+  same cut is called again.
 
 ## [0.7.1] - 2026-12-12
 

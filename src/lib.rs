@@ -20,6 +20,7 @@ pub mod tls;
 pub use access::{Access, RELEASE_MAX_AGE};
 pub use http::Auth;
 
+use openraft::LogIdOptionExt;
 use openraft::Raft;
 use openraft::network::v2::RaftNetworkV2;
 use openraft::rt::WatchReceiver;
@@ -367,7 +368,8 @@ impl Cluster {
     /// read barrier, it returns `NotLeader` with the leader when known. Refused (not an error in
     /// the cluster) while a membership change is uncommitted, while the version gate does not
     /// pass, or when the read barrier loses quorum or does not settle within 10 s. Call again
-    /// until `done`.
+    /// until `done`. The final call can also be `Refused` while the cut's snapshot is not in place;
+    /// call again with the same cut.
     pub async fn compact(&self, before: u64) -> Result<CompactStep, MemberError> {
         let raft = self
             .raft()
@@ -404,6 +406,8 @@ impl Cluster {
             .map_err(|e| MemberError::Refused(e.to_string()))?;
         let cut = before.min(head + 1);
         if scanned >= cut {
+            // A retry after an ambiguous final window lands here: the cut's snapshot is ensured here too.
+            self.cut_snapshot_in_place(raft).await?;
             return Ok(CompactStep {
                 scanned,
                 done: true,
@@ -435,12 +439,45 @@ impl Cluster {
         if done {
             // One snapshot for the whole run, once it has reached the cut. Each window is in the log
             // until then, and a stale snapshot is still served (it is self-contained).
-            let _ = raft.trigger().snapshot().await;
+            self.cut_snapshot_in_place(raft).await?;
         }
         Ok(CompactStep {
             scanned: window,
             done,
         })
+    }
+
+    /// Makes sure the stored snapshot covers the applied log, so it holds the run's cut. A trigger
+    /// can be declined (an install, the version gate) or absorbed by an older build, so this asks
+    /// and waits, bounded by the write timeout. Not in place is `Refused`: call again with the same
+    /// cut, and the run's done path asks again.
+    async fn cut_snapshot_in_place(&self, raft: &TalaanRaft) -> Result<(), MemberError> {
+        let (applied, stored) = {
+            let m = raft.metrics();
+            let m = m.borrow_watched();
+            (m.last_applied.index(), m.snapshot.index())
+        };
+        let Some(applied) = applied else {
+            return Ok(());
+        };
+        if stored.is_some_and(|s| s >= applied) {
+            return Ok(());
+        }
+        let refused = || {
+            MemberError::Refused(
+                "the snapshot of the compaction cut is not in place yet; call again with the same cut"
+                    .into(),
+            )
+        };
+        raft.trigger().snapshot().await.map_err(|_| refused())?;
+        raft.wait(Some(self.shared.write_timeout))
+            .metrics(
+                |m| m.snapshot.index().is_some_and(|s| s >= applied),
+                "the cut's snapshot",
+            )
+            .await
+            .map(|_| ())
+            .map_err(|_| refused())
     }
 }
 

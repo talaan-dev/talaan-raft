@@ -196,8 +196,12 @@ async fn a_run_snapshots_once_when_it_reaches_the_cut() {
     // A window short of the cut is not a snapshot: the run is still going.
     let first = cluster.compact(cut).await.unwrap();
     assert!(!first.done);
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(snapshot_index(&raft), before, "no snapshot per window");
+    // Bounded: any snapshot that appears in the window fails the test at once.
+    let until = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < until {
+        assert_eq!(snapshot_index(&raft), before, "no snapshot per window");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     // The window that reaches the cut triggers the run's one snapshot.
     let second = cluster.compact(cut).await.unwrap();
@@ -218,4 +222,29 @@ async fn a_run_snapshots_once_when_it_reaches_the_cut() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retried_final_call_returns_with_the_cut_snapshot_in_place() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (dir, cluster, store, raft) = start(tmp.path(), true).await;
+    add_people(&dir, 0, 1_050).await;
+    let cut = store.head().unwrap() - 20;
+    let applied = || {
+        let m = raft.metrics();
+        let m = m.borrow_watched();
+        m.last_applied.as_ref().map_or(0, |l| l.index())
+    };
+
+    let first = cluster.compact(cut).await.unwrap();
+    assert!(!first.done);
+    let second = cluster.compact(cut).await.unwrap();
+    assert!(second.done);
+    // A call that reports done has the cut's snapshot in place: no polling.
+    assert!(snapshot_index(&raft).is_some_and(|i| i >= applied()));
+
+    // A retry of the final call takes the early path and must still leave it in place.
+    let retry = cluster.compact(cut).await.unwrap();
+    assert_eq!((retry.scanned, retry.done), (cut, true));
+    assert!(snapshot_index(&raft).is_some_and(|i| i >= applied()));
 }
