@@ -133,6 +133,36 @@ pub struct CompactStep {
 /// 64 MiB (pooled p99 about 0.6 s per window). The n1 release gate is not run yet.
 pub const COMPACT_WINDOW: u64 = 1000;
 
+/// Timings from the Raft state machine, for metrics. Every method defaults to doing nothing; a
+/// [`Cluster`] with no observer reports nothing. Durations are wall seconds; label values are the
+/// fixed strings named on each method. Set with [`Cluster::with_observer`].
+pub trait Observer: Send + Sync {
+    /// One apply's critical section, including its wait for the apply lock. `kind` is `compact`
+    /// for a Compact entry and `events` for every other entry (events, membership, revoke, blank).
+    fn apply(&self, _kind: &str, _seconds: f64) {}
+    /// Time waiting for the state machine lock. `op` is `apply`, `compact`, `build_final` or
+    /// `install`. The observer runs after the lock is released, so it never extends the hold.
+    fn lock_wait(&self, _op: &str, _seconds: f64) {}
+    /// Time the state machine lock was held. `section` is `compact`, `build_final` or
+    /// `install_step`. The observer runs after the lock is released.
+    fn lock_hold(&self, _section: &str, _seconds: f64) {}
+    /// A whole snapshot build (its lock waits included), with the size of the body it made.
+    fn snapshot_build(&self, _seconds: f64, _body_bytes: usize) {}
+    /// A snapshot build that failed, after `seconds`. No body was made, so only the time is reported.
+    fn snapshot_build_failed(&self, _seconds: f64) {}
+}
+
+/// Bucket edges (seconds) for the duration histograms an [`Observer`] feeds: 1 ms to 60 s. Each
+/// threshold a gate uses (50 ms, 1 s, 5 s, 10 s) is an exact edge, so its p99 test can be decided.
+pub const LATENCY_BUCKETS_SECONDS: [f64; 14] = [
+    0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
+];
+
+/// The observer a Cluster uses when none was set.
+struct Silent;
+
+impl Observer for Silent {}
+
 openraft::declare_raft_types!(
     pub TypeConfig:
         D = Entry,
@@ -157,6 +187,7 @@ struct Shared {
     dir: OnceLock<Weak<Directory>>,
     access: Arc<Access>,
     compactor: OnceLock<Arc<dyn Compactor>>,
+    observer: OnceLock<Arc<dyn Observer>>,
 }
 
 /// One member of a cluster. Create it, give [`Cluster::consensus`] to the `Directory`, then
@@ -201,6 +232,7 @@ impl Cluster {
                 dir: OnceLock::new(),
                 access: Arc::new(Access::new(id)),
                 compactor: OnceLock::new(),
+                observer: OnceLock::new(),
             }),
         }
     }
@@ -225,6 +257,12 @@ impl Cluster {
         if self.shared.compactor.set(compactor).is_ok() {
             self.shared.access.set_compacts();
         }
+        self
+    }
+
+    /// Reports the state machine's timings to `observer` (see [`Observer`]). Only the first call counts.
+    pub fn with_observer(self, observer: Arc<dyn Observer>) -> Self {
+        let _ = self.shared.observer.set(observer);
         self
     }
 
@@ -263,10 +301,17 @@ impl Cluster {
         let id = self.shared.id;
         let access = self.shared.access.clone();
         let compactor = self.shared.compactor.get().cloned();
-        let (log, sm) =
-            tokio::task::spawn_blocking(move || store::open(&path, dir, id, access, compactor))
-                .await
-                .map_err(|e| e.to_string())??;
+        let observer = self
+            .shared
+            .observer
+            .get()
+            .cloned()
+            .unwrap_or_else(|| Arc::new(Silent));
+        let (log, sm) = tokio::task::spawn_blocking(move || {
+            store::open_observed(&path, dir, id, access, compactor, observer)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
         let config = openraft::Config {
             cluster_name: "talaan".into(),
             heartbeat_interval: HEARTBEAT_MS,
@@ -582,30 +627,36 @@ pub async fn poll_releases(raft: &TalaanRaft, access: &Access, client: &reqwest:
         .iter()
         .filter(|(id, _)| **id != st.id && !access.is_revoked(**id))
     {
-        access.observe_release(*id, fetch_release(client, &m.raft_url).await);
-        access.observe_compacts(*id, fetch_compacts(client, &m.raft_url).await);
+        let release = fetch_release(client, &m.raft_url).await;
+        let compacts = fetch_compacts(client, &m.raft_url).await;
+        access.observe_poll(*id, release, compacts);
     }
 }
 
 /// Whether a member reports a compactor on `GET /raft/compaction`. Unreachable or unknown counts as
 /// no: the cut waits for it.
-pub(crate) async fn fetch_compacts(client: &reqwest::Client, raft_url: &str) -> bool {
+/// `Err` when the member cannot be reached; an answer that is not a compactor is `Ok(false)`.
+pub(crate) async fn fetch_compacts(client: &reqwest::Client, raft_url: &str) -> Result<bool, ()> {
     let url = format!("{}/raft/compaction", raft_url.trim_end_matches('/'));
     let Ok(resp) = client.get(url).send().await else {
-        return false;
+        return Err(());
     };
-    resp.json::<bool>().await.unwrap_or(false)
+    Ok(resp.json::<bool>().await.unwrap_or(false))
 }
 
-/// The `release` a member reports on `GET /raft/release`, or `None` when it reports none or cannot be
-/// asked. No credential is sent: the route exposes only the release string.
-pub(crate) async fn fetch_release(client: &reqwest::Client, raft_url: &str) -> Option<String> {
+/// The `release` a member reports on `GET /raft/release`: `Ok(None)` when it reports none (or
+/// refuses the route), `Err` when it cannot be reached. No credential is sent: the route exposes
+/// only the release string.
+pub(crate) async fn fetch_release(
+    client: &reqwest::Client,
+    raft_url: &str,
+) -> Result<Option<String>, ()> {
     let url = format!("{}/raft/release", raft_url.trim_end_matches('/'));
     let Ok(mut r) = client.get(url).send().await else {
-        return None;
+        return Err(());
     };
     if !r.status().is_success() {
-        return None;
+        return Ok(None);
     }
     // The answer is one JSON string or null: a peer that sends more is not read past the cap.
     let mut body = Vec::new();
@@ -615,12 +666,12 @@ pub(crate) async fn fetch_release(client: &reqwest::Client, raft_url: &str) -> O
                 body.extend_from_slice(&chunk);
             }
             Ok(None) => break,
-            _ => return None,
+            _ => return Ok(None),
         }
     }
-    serde_json::from_slice::<Option<String>>(&body)
+    Ok(serde_json::from_slice::<Option<String>>(&body)
         .ok()
-        .flatten()
+        .flatten())
 }
 
 /// The largest `/raft/release` answer read from a peer (bytes).
@@ -1140,5 +1191,20 @@ mod spki_format_tests {
         let m: Member = serde_json::from_str(bound).unwrap();
         assert_eq!(m.spki.as_deref(), Some("sha256/AAAA"));
         assert_eq!(serde_json::to_string(&m).unwrap(), bound);
+    }
+}
+
+#[cfg(test)]
+mod bucket_tests {
+    use super::LATENCY_BUCKETS_SECONDS as B;
+
+    #[test]
+    fn buckets_span_1ms_to_60s_with_the_gate_thresholds_as_edges() {
+        assert_eq!(B[0], 0.001);
+        assert_eq!(B[B.len() - 1], 60.0);
+        assert!(B.windows(2).all(|w| w[0] < w[1]), "strictly increasing");
+        for edge in [0.05, 1.0, 5.0, 10.0] {
+            assert!(B.contains(&edge), "{edge} is an edge");
+        }
     }
 }

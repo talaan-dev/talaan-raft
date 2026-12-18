@@ -211,6 +211,17 @@ async fn cut_all(n: &Node) {
     panic!("the cut did not finish");
 }
 
+/// `cut_all`, polling every member before each window: a cut can outlast the 30 s freshness limit.
+async fn cut_all_polling(n: &Node) {
+    for _ in 0..200 {
+        poll(n).await;
+        if n.cl.compact(u64::MAX).await.unwrap().done {
+            return;
+        }
+    }
+    panic!("the cut did not finish");
+}
+
 /// Poll every member's release and compactor, so the gate reads fresh values.
 async fn poll(n: &Node) {
     let client = talaan_raft::release_client(None).unwrap();
@@ -703,8 +714,11 @@ async fn a_new_leader_with_a_pre_cut_snapshot_does_not_stall_the_cut_members() {
             wait_count(&b, 30).await;
             wait_count(&c, 30).await;
 
-            // The cut lands on the leader; every member applies the Compact.
-            cut_all(&a).await;
+            // The cut lands on the leader; every member applies the Compact. The readings above are
+            // hand-fed with observe_release and observe_compacts, which never fill the last answer
+            // (`answered`), so a routine snapshot is declined until a poll records one. cut_all_polling
+            // polls before each window, because the readings go stale after RELEASE_MAX_AGE.
+            cut_all_polling(&a).await;
             let t = Instant::now();
             while !(b.store.compacted_scanned().unwrap() > 0
                 && c.store.compacted_scanned().unwrap() > 0)
