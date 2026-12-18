@@ -1,7 +1,7 @@
 //! The Raft log (its own redb file) and the state machine (Talaan's `Directory`).
 
 use crate::access::Access;
-use crate::{COMPACT_WINDOW, Compactor, Entry, TypeConfig};
+use crate::{COMPACT_WINDOW, Compactor, Entry, Observer, TypeConfig};
 use futures_util::{Stream, TryStreamExt};
 use openraft::alias::{EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf};
 use openraft::entry::RaftEntry;
@@ -15,9 +15,10 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeSet;
 use std::fmt::Debug;
 use std::io::{self, Cursor};
-use std::ops::RangeBounds;
+use std::ops::{Deref, DerefMut, RangeBounds};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 use talaan_core::{DirError, Directory, DirectoryEvent};
 
 const LOG: TableDefinition<u64, &[u8]> = TableDefinition::new("log");
@@ -428,6 +429,8 @@ pub struct StateMachine {
     dir: Arc<Directory>,
     access: Arc<Access>,
     compactor: Option<Arc<dyn Compactor>>,
+    /// Timings for metrics (see `Observer`). Silent unless the cluster set one.
+    obs: Arc<dyn Observer>,
     /// Held while a Compact is applied with its `Applied` write, while a build reads `Applied` with
     /// the scan point, while a build swaps its record, and for each install step and the install's
     /// finish. `Gate::pinned` is set while a fallback build reads its pages with the lock released:
@@ -506,6 +509,42 @@ fn lock_guard<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// A lock guard that reports, once released, how long it waited (under `op`) and how long it was
+/// held (under `section`; None: the hold is not reported).
+struct Held<'a, G> {
+    guard: Option<G>,
+    obs: &'a dyn Observer,
+    op: &'static str,
+    wait: f64,
+    section: Option<&'static str>,
+    since: Instant,
+}
+
+impl<G: Deref> Deref for Held<'_, G> {
+    type Target = G::Target;
+    fn deref(&self) -> &G::Target {
+        self.guard.as_deref().expect("held until drop")
+    }
+}
+
+impl<G: DerefMut> DerefMut for Held<'_, G> {
+    fn deref_mut(&mut self) -> &mut G::Target {
+        self.guard.as_deref_mut().expect("held until drop")
+    }
+}
+
+impl<G> Drop for Held<'_, G> {
+    fn drop(&mut self) {
+        let secs = self.since.elapsed().as_secs_f64();
+        // Released before the observer runs, so neither report is part of the hold.
+        drop(self.guard.take());
+        self.obs.lock_wait(self.op, self.wait);
+        if let Some(section) = self.section {
+            self.obs.lock_hold(section, secs);
+        }
+    }
+}
+
 /// Events per page when a snapshot is built (each page is read in its own transaction).
 const BUILD_PAGE: usize = 1000;
 
@@ -533,12 +572,25 @@ pub(crate) fn is_new(path: &Path) -> Result<bool, String> {
     Ok(empty)
 }
 
+/// [`open_observed`] with no observer, for tests.
+#[cfg(test)]
 pub(crate) fn open(
     path: &Path,
     dir: Arc<Directory>,
     id: u64,
     access: Arc<Access>,
     compactor: Option<Arc<dyn Compactor>>,
+) -> Result<(LogStore, StateMachine), String> {
+    open_observed(path, dir, id, access, compactor, Arc::new(crate::Silent))
+}
+
+pub(crate) fn open_observed(
+    path: &Path,
+    dir: Arc<Directory>,
+    id: u64,
+    access: Arc<Access>,
+    compactor: Option<Arc<dyn Compactor>>,
+    obs: Arc<dyn Observer>,
 ) -> Result<(LogStore, StateMachine), String> {
     let db = Arc::new(Database::create(path).map_err(|e| e.to_string())?);
     let bodies =
@@ -565,6 +617,7 @@ pub(crate) fn open(
         dir,
         access: access.clone(),
         compactor,
+        obs,
         lock: Arc::new(std::sync::Mutex::new(Gate::default())),
         changed: Arc::new(std::sync::Condvar::new()),
         build_gate: Default::default(),
@@ -697,12 +750,27 @@ impl StateMachine {
     /// the record that says how far it went are one critical section: a build that holds
     /// the lock reads the two together.
     fn commit_applied(&self, compact: Option<u64>, mut rec: Applied) -> io::Result<Applied> {
-        // A Compact waits out a pinned build; Events applies go straight through.
-        let _guard = if compact.is_some() {
-            self.gate(false)
-        } else {
-            lock_guard(&self.lock)
+        let start = Instant::now();
+        let res = {
+            // A Compact waits out a pinned build; Events applies go straight through.
+            let _guard = if compact.is_some() {
+                self.timed("compact", Some("compact"), || self.gate(false))
+            } else {
+                self.timed("apply", None, || lock_guard(&self.lock))
+            };
+            self.write_applied(compact, &mut rec)
         };
+        let kind = if compact.is_some() {
+            "compact"
+        } else {
+            "events"
+        };
+        self.obs.apply(kind, start.elapsed().as_secs_f64());
+        res.map(|()| rec)
+    }
+
+    /// The store's compact (for a Compact entry) and the `Applied` write, under the apply lock.
+    fn write_applied(&self, compact: Option<u64>, rec: &mut Applied) -> io::Result<()> {
         if let Some(before) = compact {
             let k = self
                 .compactor
@@ -713,8 +781,7 @@ impl StateMachine {
             self.access.set_cut();
         }
         rec.head = head(&self.dir)?;
-        put_meta(&self.db, "applied", &rec)?;
-        Ok(rec)
+        put_meta(&self.db, "applied", rec)
     }
 
     /// Startup only. Gives a record with no stored bytes its bytes, rebuilt from the state it
@@ -749,7 +816,7 @@ impl StateMachine {
         };
         loop {
             let done = {
-                let _gate = self.gate(false);
+                let _gate = self.timed("install", Some("install_step"), || self.gate(false));
                 let s = k.compacted_scanned()?;
                 if s >= cut {
                     true
@@ -1055,7 +1122,7 @@ impl StateMachine {
             self.access.set_cut();
         }
         let prev = {
-            let _gate = self.gate(false);
+            let _gate = self.timed("install", Some("install_step"), || self.gate(false));
             let tx = self.db.begin_write().map_err(ioe)?;
             let prev = {
                 let mut t = tx.open_table(META).map_err(ioe)?;
@@ -1100,6 +1167,23 @@ impl StateMachine {
     /// id) cannot happen. A cut that lands during the pages restarts the build. Only storage errors
     /// are returned.
     fn build(&self) -> io::Result<SnapshotOf<TypeConfig, Cursor<Vec<u8>>>> {
+        let start = Instant::now();
+        match self.build_tries() {
+            Ok(snap) => {
+                self.obs
+                    .snapshot_build(start.elapsed().as_secs_f64(), snap.snapshot.get_ref().len());
+                Ok(snap)
+            }
+            Err(e) => {
+                self.obs
+                    .snapshot_build_failed(start.elapsed().as_secs_f64());
+                Err(e)
+            }
+        }
+    }
+
+    /// The unpinned tries, then the pin (see `build_once` and `build_pinned`).
+    fn build_tries(&self) -> io::Result<SnapshotOf<TypeConfig, Cursor<Vec<u8>>>> {
         self.refuse_if_poisoned()?;
         let _one = lock_guard(&self.build_gate);
         for _ in 0..BUILD_TRIES {
@@ -1118,6 +1202,26 @@ impl StateMachine {
         Ok((a, self.scanned()?))
     }
 
+    /// Takes a lock with `take` and returns a guard. Once released, the guard reports the wait under
+    /// `op` and, if `section` is set, the hold under `section`.
+    fn timed<'a, G>(
+        &'a self,
+        op: &'static str,
+        section: Option<&'static str>,
+        take: impl FnOnce() -> G,
+    ) -> Held<'a, G> {
+        let start = Instant::now();
+        let guard = take();
+        Held {
+            guard: Some(guard),
+            obs: self.obs.as_ref(),
+            op,
+            wait: start.elapsed().as_secs_f64(),
+            section,
+            since: Instant::now(),
+        }
+    }
+
     /// Waits out a pinned build and an install, then takes the lock. A build's read and final check
     /// use this, and so do an install's steps and finish (`wait_install` false: only the pin).
     fn gate(&self, wait_install: bool) -> std::sync::MutexGuard<'_, Gate> {
@@ -1130,7 +1234,8 @@ impl StateMachine {
 
     /// Marks an install running in this process. It waits out a pinned build first.
     fn begin_install(&self) -> InstallFlag {
-        self.gate(false).installing = true;
+        self.timed("install", Some("install_step"), || self.gate(false))
+            .installing = true;
         InstallFlag(
             self.lock.clone(),
             self.changed.clone(),
@@ -1290,7 +1395,7 @@ impl StateMachine {
         );
         let out = {
             // The final check: no Compact since the read (the scan point is the only thing that says so).
-            let _final = self.gate(true);
+            let _final = self.timed("build_final", Some("build_final"), || self.gate(true));
             if self.scanned()? == scanned {
                 Some(self.store_record(rec, key)?)
             } else {
@@ -1351,7 +1456,7 @@ impl StateMachine {
             self.stage_body(&body, log_key(&rec.meta.last_log_id), rec.head)?,
         );
         let out = {
-            let _final = self.gate(true);
+            let _final = self.timed("build_final", Some("build_final"), || self.gate(true));
             self.store_record(rec, key)?
         };
         self.settle(out, key)?;
@@ -1471,11 +1576,13 @@ impl RaftStateMachine<TypeConfig> for StateMachine {
             };
             // A format 2 or 3 snapshot needs every member to read it. A
             // format 3 one also needs every member to keep the history the cut removes (a compactor).
+            // A down member counts by its last answer (see `Access::routine_compaction_ok`): the
+            // Compact and Revoke proposals that made this history needed fresh answers.
             let members = a.membership.membership().nodes().map(|(id, _)| *id);
             let ok = if scanned > 0 {
-                self.access.compaction_ok(members)
+                self.access.routine_compaction_ok(members)
             } else if !a.revoked.is_empty() {
-                self.access.release_ok(members)
+                self.access.routine_release_ok(members)
             } else {
                 true
             };
@@ -2254,6 +2361,8 @@ mod gate_tests {
         assert!(sm.try_create_snapshot_builder(true).await.is_some());
         // Once member 2 is known to be new enough, the policy build runs.
         access.observe_release(2, Some("0.7.0".into()));
+        // A poll that reaches member 2 records its answer too (see `poll_releases`).
+        access.observe_answer(2, Some("0.7.0".into()), true);
         assert!(sm.try_create_snapshot_builder(false).await.is_some());
     }
 }
@@ -2352,6 +2461,212 @@ mod cut_tests {
             Arc::new(Access::new(1)),
         );
         (store, sm)
+    }
+
+    /// One report the state machine made (see `Observer`).
+    #[derive(Debug, PartialEq)]
+    enum Call {
+        Apply(String, f64),
+        Wait(String, f64),
+        Hold(String, f64),
+        Build(f64, usize),
+        BuildFailed(f64),
+    }
+
+    #[derive(Default)]
+    struct Recorder(std::sync::Mutex<Vec<Call>>);
+
+    impl Recorder {
+        fn take(&self) -> Vec<Call> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+
+    impl Observer for Recorder {
+        fn apply(&self, kind: &str, seconds: f64) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(Call::Apply(kind.into(), seconds));
+        }
+        fn lock_wait(&self, op: &str, seconds: f64) {
+            self.0.lock().unwrap().push(Call::Wait(op.into(), seconds));
+        }
+        fn lock_hold(&self, section: &str, seconds: f64) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(Call::Hold(section.into(), seconds));
+        }
+        fn snapshot_build(&self, seconds: f64, body_bytes: usize) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(Call::Build(seconds, body_bytes));
+        }
+        fn snapshot_build_failed(&self, seconds: f64) {
+            self.0.lock().unwrap().push(Call::BuildFailed(seconds));
+        }
+    }
+
+    /// `fresh`, with the state machine reporting to a recorder.
+    fn observed(root: &Path) -> (Arc<RedbStore>, StateMachine, Arc<Recorder>) {
+        std::fs::create_dir_all(root).unwrap();
+        let store = Arc::new(RedbStore::open(&root.join("talaan.redb")).unwrap());
+        let dir =
+            Arc::new(Directory::new(store.clone(), vec![], "dc=x", "cn=admin,dc=x", "pw").unwrap());
+        let rec = Arc::new(Recorder::default());
+        let (_, sm) = open_observed(
+            &root.join("raft.redb"),
+            dir,
+            1,
+            Arc::new(Access::new(1)),
+            Some(Arc::new(Cut(store.clone()))),
+            rec.clone(),
+        )
+        .unwrap();
+        (store, sm, rec)
+    }
+
+    #[test]
+    fn a_build_reports_its_time_its_body_and_its_final_lock() {
+        let t = tempfile::tempdir().unwrap();
+        let (store, sm, rec) = observed(t.path());
+        store.commit_batch(history(10)).unwrap();
+        set_applied(&sm, 10);
+        rec.take();
+        let snap = sm.build().unwrap();
+        let calls = rec.take();
+        let bytes = snap.snapshot.get_ref().len();
+        let Some(&Call::Build(secs, reported)) =
+            calls.iter().find(|c| matches!(c, Call::Build(..)))
+        else {
+            panic!("no snapshot_build report: {calls:?}");
+        };
+        assert_eq!(reported, bytes);
+        assert!(bytes > 0 && secs >= 0.0);
+        calls_wait(&calls, "build_final");
+        let hold = calls_hold(&calls, "build_final").expect("build_final hold reported");
+        assert!(hold <= secs, "the final hold is inside the build");
+    }
+
+    /// The seconds of the one `Wait` for `op`.
+    fn calls_wait(calls: &[Call], op: &str) -> f64 {
+        calls
+            .iter()
+            .find_map(|c| match c {
+                Call::Wait(o, s) if o == op => Some(*s),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no lock_wait for {op}: {calls:?}"))
+    }
+
+    /// The seconds of the one `Hold` for `section`, if reported.
+    fn calls_hold(calls: &[Call], section: &str) -> Option<f64> {
+        calls.iter().find_map(|c| match c {
+            Call::Hold(s, secs) if s == section => Some(*secs),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_failed_build_reports_its_time_and_no_body() {
+        let t = tempfile::tempdir().unwrap();
+        let (store, sm, rec) = observed(t.path());
+        store.commit_batch(history(10)).unwrap();
+        set_applied(&sm, 10);
+        // A poisoned install makes every build refuse before it reads anything.
+        sm.poisoned.store(true, std::sync::atomic::Ordering::SeqCst);
+        rec.take();
+        assert!(sm.build().is_err());
+        let calls = rec.take();
+        assert!(
+            calls
+                .iter()
+                .any(|c| matches!(c, Call::BuildFailed(s) if *s >= 0.0)),
+            "no snapshot_build_failed report: {calls:?}"
+        );
+        assert!(
+            !calls.iter().any(|c| matches!(c, Call::Build(..))),
+            "a failed build reports no body: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn a_slow_body_write_is_build_time_not_final_lock_hold() {
+        // The body is written before the lock is taken for the record swap (0.7.2), so a slow
+        // write shows in the build's seconds and not in the final hold.
+        let t = tempfile::tempdir().unwrap();
+        let (store, sm, rec) = observed(t.path());
+        store.commit_batch(history(10)).unwrap();
+        set_applied(&sm, 10);
+        let pause = std::time::Duration::from_millis(300);
+        *sm.body_hook.lock().unwrap() = Some(Box::new(move || std::thread::sleep(pause)));
+        rec.take();
+        sm.build().unwrap();
+        let calls = rec.take();
+        let Some(&Call::Build(secs, _)) = calls.iter().find(|c| matches!(c, Call::Build(..)))
+        else {
+            panic!("no snapshot_build report: {calls:?}");
+        };
+        assert!(secs >= 0.3, "build took {secs}");
+        let hold = calls_hold(&calls, "build_final").expect("build_final hold reported");
+        assert!(hold < 0.15, "final hold {hold} includes the body write");
+    }
+
+    #[test]
+    fn applies_report_kind_wait_and_hold() {
+        let t = tempfile::tempdir().unwrap();
+        let (store, sm, rec) = observed(t.path());
+        store.commit_batch(history(30)).unwrap();
+        rec.take();
+        sm.commit_applied(None, Applied::default()).unwrap();
+        sm.commit_applied(Some(25), Applied::default()).unwrap();
+        let calls = rec.take();
+        let kinds: Vec<&str> = calls
+            .iter()
+            .filter_map(|c| match c {
+                Call::Apply(k, _) => Some(k.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(kinds, ["events", "compact"]);
+        calls_wait(&calls, "apply");
+        let compact_wait = calls_wait(&calls, "compact");
+        assert!(compact_wait >= 0.0);
+        let hold = calls_hold(&calls, "compact").expect("compact hold reported");
+        assert!(
+            calls_hold(&calls, "apply").is_none(),
+            "events applies report no hold"
+        );
+        let compact_apply = calls
+            .iter()
+            .find_map(|c| match c {
+                Call::Apply(k, s) if k == "compact" => Some(*s),
+                _ => None,
+            })
+            .unwrap();
+        assert!(compact_apply >= hold, "an apply includes its hold");
+    }
+
+    #[test]
+    fn an_apply_waiting_on_the_lock_reports_the_wait() {
+        let t = tempfile::tempdir().unwrap();
+        let (_store, sm, rec) = observed(t.path());
+        let lock = sm.lock.clone();
+        let (taken_tx, taken_rx) = std::sync::mpsc::channel::<()>();
+        rec.take();
+        std::thread::scope(|s| {
+            s.spawn(move || {
+                let _g = lock_guard(&lock);
+                taken_tx.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            });
+            taken_rx.recv().unwrap();
+            sm.commit_applied(None, Applied::default()).unwrap();
+        });
+        let calls = rec.take();
+        assert!(calls_wait(&calls, "apply") >= 0.15, "{calls:?}");
     }
 
     /// Record `head` as this member's applied position (what a Raft apply would have written).
@@ -2847,10 +3162,79 @@ mod cut_tests {
             "a release alone does not pass a cut: member 2 may have no compactor"
         );
         access.observe_compacts(2, true);
+        // A poll that reaches member 2 records its answer too (see `poll_releases`).
+        access.observe_answer(2, Some("0.8.0".into()), true);
         assert!(
             sm.try_create_snapshot_builder(false).await.is_some(),
             "the gate passes"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_routine_build_goes_on_while_a_member_is_down_after_a_cut() {
+        // Cut history, then member 2 goes down for longer than RELEASE_MAX_AGE. Routine builds
+        // keep running on its last answer; a member whose last answer is old, or never came, still
+        // defers them.
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("down");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Arc::new(RedbStore::open(&root.join("talaan.redb")).unwrap());
+        let access = Arc::new(Access::new(1));
+        access.set_release("0.8.0", "0.8.0");
+        access.set_compacts();
+        let sm = open_member(
+            &root,
+            &store,
+            Some(Arc::new(Cut(store.clone()))),
+            access.clone(),
+        );
+        store.commit_batch(history(8)).unwrap();
+        store.compact(4).unwrap();
+        let membership = StoredMembershipOf::<TypeConfig>::new(
+            None,
+            Membership::new(
+                vec![BTreeSet::from([1])],
+                BTreeMap::from([(1, Member::default()), (2, Member::default())]),
+            )
+            .unwrap(),
+        );
+        put_meta(
+            &sm.db,
+            "applied",
+            &Applied {
+                log_id: None,
+                membership,
+                head: store.head().unwrap(),
+                revoked: BTreeSet::new(),
+                removed: BTreeSet::new(),
+            },
+        )
+        .unwrap();
+        let mut sm = sm;
+        assert!(
+            sm.try_create_snapshot_builder(false).await.is_none(),
+            "member 2 was never reached"
+        );
+        // Reached once, at the bar, then down.
+        access.observe_release(2, Some("0.8.0".into()));
+        access.observe_compacts(2, true);
+        access.observe_answer(2, Some("0.8.0".into()), true);
+        assert!(sm.try_create_snapshot_builder(false).await.is_some());
+        tokio::time::advance(crate::access::RELEASE_MAX_AGE + std::time::Duration::from_secs(1))
+            .await;
+        assert!(
+            sm.try_create_snapshot_builder(false).await.is_some(),
+            "a routine build goes on with member 2 down past the freshness limit"
+        );
+        // Reached again at an old release (downgraded while down): the routine build defers.
+        access.observe_release(2, Some("0.7.1".into()));
+        access.observe_answer(2, Some("0.7.1".into()), true);
+        assert!(
+            sm.try_create_snapshot_builder(false).await.is_none(),
+            "a member that answers with an old release blocks routine builds"
+        );
+        // A forced build is never gated.
+        assert!(sm.try_create_snapshot_builder(true).await.is_some());
     }
 
     /// An Entry as Raft logs it, built from its JSON (the form `golden` tests use).

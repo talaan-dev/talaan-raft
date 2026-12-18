@@ -49,6 +49,16 @@ pub struct Access {
     cut: AtomicBool,
     /// Polled compaction capability of each other member, with when it was read.
     seen_compacts: Mutex<BTreeMap<u64, (Instant, bool)>>,
+    /// What each other member last answered when it was reached: its release (None: it gave none)
+    /// and whether it had a compactor. A poll that cannot reach the member leaves it alone (see
+    /// `routine_compaction_ok`). A reached member whose compactor probe failed is recorded as no
+    /// compactor. It is in memory and every member polls (talaan every 10 s), so a new leader usually
+    /// has answers already. A member that just restarted has none: if it leads while a member it never
+    /// reached is down, routine builds after a cut or Revoke wait until that member answers. Accepted
+    /// risk: a member downgraded below the minimum release while it was down keeps its last positive
+    /// answer until the next poll. Policy: downgrading a member is supported only before a compaction
+    /// cut.
+    answered: Mutex<BTreeMap<u64, (Option<String>, bool)>>,
     /// The member's compactor, when it has one: `scanned` reads the store's scan point through it.
     scan: OnceLock<Arc<dyn crate::Compactor>>,
     /// Set in certificate mode: member raft URLs must be https.
@@ -84,6 +94,7 @@ impl Access {
             compacts: AtomicBool::new(false),
             cut: AtomicBool::new(false),
             seen_compacts: Mutex::new(BTreeMap::new()),
+            answered: Mutex::new(BTreeMap::new()),
             https_only: AtomicBool::new(false),
             unbound: std::sync::atomic::AtomicU64::new(0),
             unbound_warned: Mutex::default(),
@@ -313,6 +324,59 @@ impl Access {
         })
     }
 
+    /// Record what member `id` answered when it was reached (see `answered`).
+    pub fn observe_answer(&self, id: u64, release: Option<String>, compacts: bool) {
+        self.answered
+            .lock()
+            .unwrap()
+            .insert(id, (release, compacts));
+    }
+
+    /// Record one poll of member `id`: its release and compactor probe, `Err` when it was not reached.
+    /// A reached member's release replaces the last answer. A release without a compactor probe
+    /// counts as no compactor (fail closed). An unreached member keeps its last answer.
+    pub(crate) fn observe_poll(
+        &self,
+        id: u64,
+        release: Result<Option<String>, ()>,
+        compacts: Result<bool, ()>,
+    ) {
+        if let Ok(r) = &release {
+            self.observe_answer(id, r.clone(), compacts.unwrap_or(false));
+        }
+        self.observe_release(id, release.ok().flatten());
+        self.observe_compacts(id, compacts.unwrap_or(false));
+    }
+
+    /// The gate for a routine (policy) snapshot build once history was cut (`compaction_ok`'s rule
+    /// without the freshness limit). A member that cannot be reached counts by its last answer, so
+    /// one down member does not stop purging. A member that never answered still fails, and so does
+    /// one whose last answer was old (a reached member's answer always replaces the last one).
+    pub(crate) fn routine_compaction_ok(&self, ids: impl IntoIterator<Item = u64>) -> bool {
+        self.last_answer_ok(ids, true)
+    }
+
+    /// `routine_compaction_ok` for a build that needs only the release (a Revoke, no cut).
+    pub(crate) fn routine_release_ok(&self, ids: impl IntoIterator<Item = u64>) -> bool {
+        self.last_answer_ok(ids, false)
+    }
+
+    fn last_answer_ok(&self, ids: impl IntoIterator<Item = u64>, need_compactor: bool) -> bool {
+        let Some(rel) = self.release.get() else {
+            return false;
+        };
+        let answered = self.answered.lock().unwrap();
+        let at_min = |r: Option<&str>| r.is_some_and(|r| at_least(r, &rel.min));
+        ids.into_iter().all(|id| {
+            if id == self.id {
+                return at_min(Some(&rel.own)) && (!need_compactor || self.compacts());
+            }
+            answered
+                .get(&id)
+                .is_some_and(|(r, c)| at_min(r.as_deref()) && (!need_compactor || *c))
+        })
+    }
+
     /// Whether every member in `ids` is known to run the minimum release or later. A member's
     /// reading is known only for [`RELEASE_MAX_AGE`]; this member's own release is always current.
     pub(crate) fn release_ok(&self, ids: impl IntoIterator<Item = u64>) -> bool {
@@ -518,6 +582,79 @@ mod tests {
                 "{junk:?} must not count as a release"
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn routine_builds_count_a_down_member_by_its_last_answer() {
+        let a = Access::new(1);
+        a.set_release("0.8.0", "0.8.0");
+        a.set_compacts();
+        assert!(!a.routine_compaction_ok([1, 2]), "never answered");
+        a.observe_release(2, Some("0.8.0".into()));
+        a.observe_compacts(2, true);
+        a.observe_answer(2, Some("0.8.0".into()), true);
+        tokio::time::advance(RELEASE_MAX_AGE + Duration::from_secs(1)).await;
+        assert!(
+            !a.compaction_ok([1, 2]),
+            "a Compact still needs a fresh answer"
+        );
+        assert!(
+            a.routine_compaction_ok([1, 2]),
+            "the last answer met the bar"
+        );
+        a.observe_answer(2, None, true);
+        assert!(
+            !a.routine_release_ok([1, 2]),
+            "a reached member that gives no release"
+        );
+        a.observe_answer(2, Some("0.8.0".into()), false);
+        assert!(
+            !a.routine_compaction_ok([1, 2]),
+            "no compactor in its last answer"
+        );
+        assert!(
+            a.routine_release_ok([1, 2]),
+            "a release-only build needs no compactor"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_compaction_probe_records_no_compactor() {
+        let a = Access::new(1);
+        a.set_release("0.8.0", "0.8.0");
+        a.set_compacts();
+        a.observe_poll(2, Ok(Some("0.8.0".into())), Ok(true));
+        assert!(a.routine_compaction_ok([1, 2]));
+        // Member 2 answers its release, but its compaction probe fails.
+        a.observe_poll(2, Ok(Some("0.8.0".into())), Err(()));
+        assert!(
+            !a.routine_compaction_ok([1, 2]),
+            "a failed probe is recorded as no compactor, not the stale positive answer"
+        );
+        assert!(
+            a.routine_release_ok([1, 2]),
+            "a release-only build still passes on the reached release"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unreachable_member_is_fresh_negative_and_routine_keeps_its_last_answer() {
+        let a = Access::new(1);
+        a.set_release("0.8.0", "0.8.0");
+        a.set_compacts();
+        a.observe_poll(2, Ok(Some("0.8.0".into())), Ok(true));
+        assert!(a.release_ok([2]) && a.compaction_ok([1, 2]));
+        a.observe_poll(2, Err(()), Err(()));
+        assert!(!a.release_ok([2]), "the fresh reading is negative");
+        assert!(
+            !a.compaction_ok([1, 2]),
+            "the fresh compaction gate is negative"
+        );
+        assert!(
+            a.routine_compaction_ok([1, 2]),
+            "the routine gate keeps the last answer"
+        );
+        assert!(a.routine_release_ok([1, 2]));
     }
 
     #[tokio::test(start_paused = true)]

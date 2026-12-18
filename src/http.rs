@@ -418,9 +418,8 @@ async fn add_member(State(s): State<Arc<Srv>>, body: Bytes) -> Response {
         return r;
     }
     let release = crate::fetch_release(&s.client, &b.member.raft_url).await;
-    s.access.observe_release(b.id, release);
     let compacts = crate::fetch_compacts(&s.client, &b.member.raft_url).await;
-    s.access.observe_compacts(b.id, compacts);
+    s.access.observe_poll(b.id, release, compacts);
     membership(crate::add_member(&s.raft, &s.access, b.id, b.member, b.voter).await)
 }
 

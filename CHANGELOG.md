@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+- `Observer` trait with `Cluster::with_observer`: the Raft state machine reports apply time, lock waits and holds,
+  snapshot build time and body size, and the time of a failed snapshot build (`snapshot_build_failed`). Lock waits
+  are reported after the lock is released, so an observer never extends a hold. Every method defaults to doing
+  nothing, so a cluster without an observer is unchanged.
+
+### Fixed
+- After a compaction cut or a Revoke, routine snapshots no longer stop while a member is down. A down member counts by
+  its last answer, so the log keeps being purged. Compact and Revoke proposals, `add_member`, and a member that answers
+  with an older release still need a fresh answer, or refuse.
+
 ## [0.7.2] - 2026-12-14
 
 ### Changed
