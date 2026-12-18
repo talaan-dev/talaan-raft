@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-19
+
 ### Added
 - `Observer` trait with `Cluster::with_observer`: the Raft state machine reports apply time, lock waits and holds,
   snapshot build time and body size, and the time of a failed snapshot build (`snapshot_build_failed`). Lock waits
